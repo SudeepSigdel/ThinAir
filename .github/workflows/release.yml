@@ -73,7 +73,7 @@ jobs:
       #   cosign verify ghcr.io/<owner>/thinair:<tag>
       #     --certificate-identity-regexp 'https://github.com/<owner>/ThinAir/'
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
-      - uses: sigstore/cosign-installer@v4.1.3
+      - uses: sigstore/cosign-installer@v4.1.4
       - name: Sign the image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
