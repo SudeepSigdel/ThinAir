@@ -8,7 +8,7 @@ license = { text = "MIT" }
 dependencies = [
   "fastapi>=0.115",          # API framework
   "uvicorn>=0.30",           # ASGI server (single process, no extra workers)
-  "pydantic-settings>=2.4",  # env-based config
+  "pydantic-settings>=2.16.4",  # env-based config
   "typer>=0.12",             # CLI
   "sqlmodel>=0.0.48",        # tables + Pydantic schemas in one class
   "alembic>=1.20.1",         # migrations (SQLite now, Postgres later)
