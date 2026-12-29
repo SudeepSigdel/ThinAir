@@ -3,8 +3,8 @@
 # rust-v0.166.0 (codex-rs/exec/src/exec_events.rs). See docs/agents.md.
 id: codex
 name: Codex
-version: "0.166.0"
-install: npm install -g @openai/codex@0.166.0
+version: "0.180.0"
+install: npm install -g @openai/codex@0.180.0
 needs_node: true          # the npm launcher (bin/codex.js) runs on Node.js
 needs_ca_certs: true      # the native binary uses the system CA bundle (node:22-slim has none)
 output: codex-json
@@ -23,6 +23,7 @@ command:
   - "{task}"
 env:
   CODEX_HOME: /thinair-auth                 # config, login (auth.json) and state live here
+commit_note: true
 auth:
   config_dir: /thinair-auth
   # Device-code login prints a URL and a code: open the URL on any device and enter the code.

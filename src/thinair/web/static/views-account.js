@@ -41,12 +41,18 @@ async function login(ev) {
   }
 }
 
-// A QR code from `thinair qr` opens `/#pair=<one-time code>`. Swap it for a session at once and
-// drop it from the address bar (and so from this history entry).
+// A QR code from `thinair qr` opens `/#pair=<one-time code>`. Drop the code from the address bar
+// (and so from this history entry) at once, but only use it when the person presses the button:
+// something that merely opens the page (a preview, a scanner) must not sign in or use it up.
 async function pairFromLink() {
   const m = location.hash.match(/^#pair=([A-Za-z0-9_-]{10,200})$/);
   if (!m) return false;
   history.replaceState(null, "", location.pathname + location.search);
+  hideAll();
+  show("view-pair-confirm");
+  show("pair-insecure", plainHttp(location.origin));
+  await new Promise((go) => $("pair-confirm").addEventListener("click", go, { once: true }));
+  show("view-pair-confirm", false);
   const res = await fetch("/api/pair", {
     method: "POST",
     credentials: "same-origin",
@@ -62,6 +68,12 @@ async function pairFromLink() {
       : "This QR code has expired or was already used. Create a new one with `thinair qr`.",
   );
   return "failed";
+}
+
+// http:// to anything but this computer: codes and tokens cross the network readable.
+function plainHttp(url) {
+  const u = new URL(url);
+  return u.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
 }
 
 async function logout() {

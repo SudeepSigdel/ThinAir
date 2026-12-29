@@ -52,6 +52,68 @@ def pr_branch(agent_job_id: str) -> str:
     return f"thinair/{agent_job_id}"
 
 
+def first_task_id(job: Job) -> str:
+    """The task a chain of replies started with: its branch (and so its pull request) is the
+    one later replies update."""
+    seen = {job.id}
+    with session_scope() as s:
+        while job.parent_job_id and job.parent_job_id not in seen:
+            parent = s.get(Job, job.parent_job_id)
+            if parent is None or parent.kind != JobKind.AGENT:
+                break
+            job = parent
+            seen.add(job.id)
+    return job.id
+
+
+_BRANCH = re.compile(r"(?!-|/|refs/)[A-Za-z0-9._/-]{1,100}(?<![./])")
+
+
+def check_branch(name: str) -> str:
+    """A branch name git accepts and that can't be read as an option or a full ref."""
+    bad = ("..", "//", "/.", ".lock/")
+    if (
+        not _BRANCH.fullmatch(name)
+        or name == "HEAD"
+        or name.startswith(".")
+        or name.endswith(".lock")
+        or any(b in name for b in bad)
+    ):
+        raise PRError(
+            "bad_branch",
+            "That is not a usable branch name. Use letters, numbers, . _ - and /, for "
+            "example feat/login-form.",
+        )
+    return name
+
+
+def pushed_branch(job: Job) -> tuple[str, str] | None:
+    """(branch, commit) last pushed for this task or an earlier one in its chain of replies."""
+    seen: set[str] = set()
+    with session_scope() as s:
+        current: Job | None = job
+        while current is not None and current.kind == JobKind.AGENT and current.id not in seen:
+            seen.add(current.id)
+            result = s.get(JobResult, current.id)
+            stat = (result.diff_stat if result else None) or {}
+            if stat.get("pr_branch") and stat.get("pr_sha"):
+                return stat["pr_branch"], stat["pr_sha"]
+            current = s.get(Job, current.parent_job_id) if current.parent_job_id else None
+    return None
+
+
+def suggested_branch(job: Job, stat: dict | None) -> str:
+    """What the editor offers: where this work was pushed before, else a name the task asked
+    for (reported by the agent), else Thinair's own."""
+    if pushed := pushed_branch(job):
+        return pushed[0]
+    wanted = ((stat or {}).get("commit_message") or {}).get("branch")
+    if wanted:
+        with contextlib.suppress(PRError):
+            return check_branch(wanted)
+    return pr_branch(first_task_id(job))
+
+
 def check_pr_possible(job: Job | None, result: JobResult | None) -> None:
     """Raise PRError (with a phone-readable message) unless this agent job can become a PR."""
     if job is None:
@@ -215,6 +277,19 @@ def _tick(path: str) -> str:
     return "`" + path.replace("`", "'") + "`"
 
 
+def pr_text(
+    patch: bytes | None, summary: str | None, stat: dict | None, agent_job_id: str
+) -> tuple[str, str]:
+    """(title, description) offered for a pull request: the agent's own commit message when it
+    left one, else text generated from the change."""
+    note = (stat or {}).get("commit_message") or {}
+    if not note.get("subject"):
+        return pr_title(patch), pr_body(patch, summary, agent_job_id)
+    body = note.get("body") or ""
+    rest = pr_body(patch, None, agent_job_id)
+    return note["subject"], f"{body}\n\n{rest}".strip()
+
+
 def pr_body(patch: bytes | str | None, summary: str | None, agent_job_id: str) -> str:
     """A reviewer's view: the files and their size first; the agent's own words, if any, are
     folded away at the end. The original prompt is deliberately left out."""
@@ -339,8 +414,17 @@ async def build_commit(
 
 
 async def push_branch(
-    mgr: SandboxManager, job_id: str, volume: str, branch: str, cred: "Credential | str", log
+    mgr: SandboxManager,
+    job_id: str,
+    volume: str,
+    branch: str,
+    cred: "Credential | str",
+    log,
+    *,
+    expect: str | None = None,
 ) -> None:
+    """`expect` None: force, for Thinair's own `thinair/<task>` branch. Otherwise the branch
+    must be at that commit ("" = must not exist yet), so nobody else's work is overwritten."""
     if isinstance(cred, str):  # a bare token (the PAT): kept for existing callers
         cred = Credential(cred, "token")
     log(f"[thinair] pushing branch {branch}")
@@ -348,12 +432,27 @@ async def push_branch(
         mgr,
         job_id,
         volume,
-        ["push", "-q", "--force", "origin", f"HEAD:refs/heads/{branch}"],
+        [
+            "push",
+            "-q",
+            "--force" if expect is None else f"--force-with-lease=refs/heads/{branch}:{expect}",
+            "origin",
+            f"HEAD:refs/heads/{branch}",
+        ],
         log,
         token=cred.token,
         timeout_s=300,
     )
     if code != 0:
+        if expect and any("stale info" in ln for ln in out):
+            # Merged and deleted since? Then creating it again overwrites nothing.
+            return await push_branch(mgr, job_id, volume, branch, cred, log, expect="")
+        if expect is not None and any("stale info" in ln for ln in out):
+            raise PRError(
+                "branch_exists",
+                f"The branch {branch} already has commits Thinair did not put there, so it was "
+                "left alone. Choose another branch name.",
+            )
         if cred.source == "app" and any("workflow" in ln.lower() for ln in out):
             raise PRError(
                 "push_failed",
@@ -371,6 +470,16 @@ async def push_branch(
             f"GitHub refused the push. {who} (you can only open PRs on repos you can push to). "
             "Last output: " + " | ".join(out[-3:]),
         )
+
+
+def _record_push(agent_job_id: str, branch: str, sha: str) -> None:
+    """Remember where the work went, so a retry or a reply updates that branch."""
+    with session_scope() as s:
+        row = s.get(JobResult, agent_job_id)
+        if row is not None:
+            row.diff_stat = {**(row.diff_stat or {}), "pr_branch": branch, "pr_sha": sha}
+            s.add(row)
+            s.commit()
 
 
 async def pr_executor(ctx: JobContext, mgr: SandboxManager | None) -> ExecResult:
@@ -397,13 +506,20 @@ async def pr_executor(ctx: JobContext, mgr: SandboxManager | None) -> ExecResult
             raise PRError("github_not_allowed", GITHUB_NOT_ALLOWED)
         assert result.patch is not None and parent.commit_sha is not None
         owner, name = repo_slug(repo.url)
-        branch = pr_branch(parent.id)
-        title = job.pr_title or pr_title(result.patch)
-        body = (
-            job.pr_body
-            if job.pr_body is not None
-            else pr_body(result.patch, result.summary, parent.id)
+        default = pr_branch(first_task_id(parent))
+        pushed = pushed_branch(parent)
+        branch = job.pr_branch or (pushed[0] if pushed else default)
+        # Once pushed, only update it if nobody else has since (a reviewer's commits survive).
+        if pushed and branch == pushed[0]:
+            expect = pushed[1]
+        else:
+            expect = None if branch == default else ""
+        written_title, written_body = pr_text(
+            result.patch, result.summary, result.diff_stat, parent.id
         )
+        title = job.pr_title or written_title
+        body = job.pr_body if job.pr_body is not None else written_body
+        note = (result.diff_stat or {}).get("commit_message") or {}
 
         # The push container gets a Contents:write key and nothing else. The Pull requests:write
         # key is separate and never leaves this process (it is not in any SandboxSpec).
@@ -420,11 +536,13 @@ async def pr_executor(ctx: JobContext, mgr: SandboxManager | None) -> ExecResult
                     url=repo.url,
                     sha=parent.commit_sha,
                     patch=result.patch,
-                    message=(title, f"Opened from Thinair job {parent.id}."),
+                    message=(title, note.get("body") or f"Opened from Thinair job {parent.id}."),
                     log=ctx.log,
                     token=push_cred.token,
                 )
-                await push_branch(mgr, job.id, volume, branch, push_cred, ctx.log)
+                await push_branch(mgr, job.id, volume, branch, push_cred, ctx.log, expect=expect)
+                _, head = await _git(mgr, job.id, volume, ["rev-parse", "HEAD"], lambda _: None)
+                _record_push(parent.id, branch, head[-1] if head else "")
             finally:
                 with contextlib.suppress(Exception):
                     await asyncio.shield(asyncio.to_thread(mgr.remove_volume, volume))

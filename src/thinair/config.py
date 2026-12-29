@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     # "open" turns the allowlist off. Extra hosts (comma-separated) are added for every agent,
     # e.g. registry.npmjs.org,pypi.org,files.pythonhosted.org if agents should install packages.
     agent_egress: Literal["allowlist", "open"] = "allowlist"
+    # "full": agents run in an image with git, curl, make and a compiler (about 1.6 GB on disk
+    # per stack). "slim": the same small image the tests use, for machines short of disk.
+    agent_tools: Literal["full", "slim"] = "full"
+    # Run the project's tests on an agent's change and show the outcome with the result.
+    verify_tests: bool = True
+    # When that check raised a flag (the agent changed tests, their settings or installed
+    # packages), test again in a clean copy of the project. Off: only when you press the button.
+    auto_clean_check: bool = True
     agent_egress_extra_hosts: str = ""
 
     # Unfinished (queued or running) jobs a *member* may have at once; 0 = no limit. Admins are

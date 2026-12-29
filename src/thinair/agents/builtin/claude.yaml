@@ -2,8 +2,8 @@
 # 2026-11-05; see docs/agents.md for what was checked.
 id: claude
 name: Claude Code
-version: "2.1.311"
-install: npm install -g @anthropic-ai/claude-code@2.1.311
+version: "2.1.358"
+install: npm install -g @anthropic-ai/claude-code@2.1.358
 needs_node: true          # the npm package needs Node.js 22+
 output: stream-json
 command:
@@ -20,6 +20,13 @@ command:
   - bypassPermissions
   - --max-turns
   - "80"
+# Picked per task (flags: code.claude.com/docs/en/cli-reference). Aliases follow the newest model.
+models: [opus, sonnet, haiku]
+model_args: [--model, "{model}"]
+efforts: [low, medium, high, xhigh, max]
+effort_args: [--effort, "{effort}"]
+# A reply to a finished task continues its session (kept in the login volume).
+resume_args: [--resume, "{session}"]
 env:
   CLAUDE_CONFIG_DIR: /thinair-auth          # the per-agent login volume is mounted here
   DISABLE_AUTOUPDATER: "1"
@@ -28,6 +35,7 @@ env:
   # fetches them through mcp-proxy.anthropic.com, which the allowlist blocks, and a sandbox that
   # runs repository code should not reach them anyway. Documented setting (added in v2.1.63).
   ENABLE_CLAUDEAI_MCP_SERVERS: "false"
+commit_note: true
 auth:
   config_dir: /thinair-auth
   login_command: [claude]                   # interactive: type /login, follow the link, then /exit

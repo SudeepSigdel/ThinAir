@@ -1,15 +1,16 @@
 # Gemini CLI through the Agent Client Protocol (`gemini --acp`, in the pinned 0.67.0). Shares the
 # `gemini` login: log in once with `thinair auth gemini`. Verified 2026-11-06, see docs/agents.md.
 id: gemini-acp
-name: Gemini CLI (ACP)
-version: "0.67.0"
-install: npm install -g @google/gemini-cli@0.67.0
+name: Gemini CLI (chat)
+version: "0.74.1"
+install: npm install -g @google/gemini-cli@0.74.1
 needs_node: true
 protocol: acp
 command: [gemini, --acp]
 env:
   GEMINI_CLI_HOME: /thinair-auth
   NO_BROWSER: "true"
+commit_note: true
 auth:
   config_dir: /thinair-auth
   shares_login_with: gemini

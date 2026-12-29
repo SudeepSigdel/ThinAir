@@ -1,0 +1,24 @@
+#cloud-config
+# Thinair on a new small server: paste this into the "user data" box when creating it
+# (Ubuntu 24.04, 2 GB memory or more). Then open ports 80 and 443 if your provider has a firewall,
+# wait a few minutes, and on the server run:   sudo cat /root/thinair-install.log
+# The log ends with a QR code for your phone. It works once, for 30 minutes; a new one:
+#   cd /opt/thinair && sudo docker compose exec thinair thinair qr
+#
+# Not yet tried on a real server.
+package_update: true
+packages:
+  - curl
+swap:
+  filename: /swapfile
+  size: 2G
+runcmd:
+  - - sh
+    - -c
+    - |
+      # Root-only: the log holds a sign-in code, so it must not reach the provider's console log.
+      umask 077
+      {
+        curl -fsSL https://raw.githubusercontent.com/SudeepSigdel/ThinAir/main/install.sh -o /root/thinair-install.sh &&
+          THINAIR_DIR=/opt/thinair THINAIR_INSTALL_DOCKER=yes THINAIR_PHONE=auto sh /root/thinair-install.sh
+      } >/root/thinair-install.log 2>&1

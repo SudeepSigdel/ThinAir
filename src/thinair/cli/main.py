@@ -8,6 +8,7 @@ import typer
 import uvicorn
 
 from thinair import __version__
+from thinair.agents.notices import DATA_NOTICES
 from thinair.auth import create_token, generate_token, list_tokens, revoke_token
 from thinair.config import get_settings
 from thinair.db.migrate import upgrade
@@ -335,6 +336,9 @@ def agent_add(
     typer.echo(f"Added {cfg['name']} {cfg.get('version') or ''} as {target}")
     typer.echo(f"Next: log it in with `thinair auth {agent_id}` (its own login and volume).")
     typer.echo("Its image is built on its first job (or now, with `thinair auth`).")
+    if agent_id in DATA_NOTICES:
+        typer.echo(f"\nBefore you use it: {DATA_NOTICES[agent_id]}")
+        typer.echo("The app asks you to agree before its first task.")
 
 
 @agent_app.command("remove")
@@ -633,13 +637,13 @@ def cache_clear() -> None:
 @app.command()
 def images() -> None:
     """Prepare the sandbox images now (the first job would otherwise do it)."""
-    from thinair.project.prepare import BUILDABLE_IMAGES, ensure_image
+    from thinair.project.prepare import ensure_image, wanted_images
 
     _utf8_output()
     mgr = SandboxManager()
 
     async def _all() -> None:
-        for stack in BUILDABLE_IMAGES:
+        for stack in wanted_images():
             tag = await ensure_image(mgr, stack, typer.echo)
             typer.echo(f"ready: {tag}")
 
@@ -667,6 +671,7 @@ def qr(
     new token of its own, which `thinair token list` shows and `thinair token revoke` removes.
     """
     from datetime import timedelta
+    from urllib.parse import urlsplit
 
     import segno
 
@@ -681,8 +686,17 @@ def qr(
             err=True,
         )
         raise typer.Exit(1)
-    if base.startswith("http://"):
-        typer.echo("Note: over http:// the phone can't install the app (that needs HTTPS).")
+    if base.startswith("http://") and urlsplit(base).hostname not in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
+        typer.echo(
+            "WARNING: this address is not encrypted (http://). Anyone on the network in "
+            "between can read the code and your sign-in. On a public address use HTTPS. "
+            "The phone can't install the app over http:// either.",
+            err=True,
+        )
     upgrade(get_engine())
     with session_scope() as session:
         code, short_code = create_pairing(

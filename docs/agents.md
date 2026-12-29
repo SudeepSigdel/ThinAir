@@ -4,6 +4,23 @@ Thinair never talks to a model itself. It runs an agent's own command-line tool,
 inside a sandbox next to your project, and shows you what it did. Each agent is described by one
 YAML file, so adding an agent needs no code.
 
+## OpenCode and free models
+
+`thinair agent add opencode` works with no sign-in because OpenCode falls back to the free models of
+OpenCode Zen. Its page (https://opencode.ai/docs/zen, read 2026-12-29) says some free models may use
+collected data to improve the model, and that free chat models require the OpenCode client. The list
+of models changes; check the page. Thinair asks each person to agree once before the first OpenCode
+task (`src/thinair/agents/notices.py`), and `agent add` prints the same text.
+
+## Pinned versions, 2026-12-29 update
+
+Claude Code 2.1.358, claude-agent-acp 0.120.1, Codex 0.180.0, Gemini CLI 0.74.1. What changed:
+
+- `claude auth login` prints a short `https://claude.ai/oauth/authorize?z-...` link (was a long
+  `claude.com/cai/...` one). The paste-code prompt is unchanged.
+- `codex exec` stops with "Not logged in" before `thread.started` when it has no login or key.
+  With one, the flags and JSON events are as before.
+
 ## Logging an agent in (your account, your server)
 
 Each agent keeps its login in its own Docker volume, `thinair-auth-<id>`. That volume is mounted
@@ -116,7 +133,7 @@ Source: the official docs at code.claude.com (`headless`, `cli-reference`, `iam`
 | Login check | `claude auth status` | Exit 0 = logged in, 1 = not |
 | Token login | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), or `ANTHROPIC_API_KEY` | API key wins over subscription login in `-p` mode |
 | Quiet, no self-updates | `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` | |
-| Install | `npm install -g @anthropic-ai/claude-code@2.1.311` | Needs Node.js 22+ (copied into Python images) |
+| Install | `npm install -g @anthropic-ai/claude-code@2.1.358` | Needs Node.js 22+ (copied into Python images) |
 
 Not documented, so handled defensively: the exact shape of assistant/tool messages in the stream.
 The parser shows text and tool calls it recognises and logs everything else verbatim.
@@ -139,7 +156,7 @@ CLI reference, auth, environment variables); and the JSON event schema in the so
 | Login | `codex login --device-auth` | Prints a URL and a one-time code; works without a browser on the server |
 | Login check | `codex login status` | Exit 0 = logged in, 1 = not (checked in a container) |
 | Token login | `CODEX_API_KEY` | Documented for `codex exec` |
-| Install | `npm install -g @openai/codex@0.166.0` | Node launcher + native binary |
+| Install | `npm install -g @openai/codex@0.180.0` | Node launcher + native binary |
 
 Found by running it: the native binary verifies TLS against the system CA bundle, which
 `node:22-slim` does not have (`invalid peer certificate: UnknownIssuer`). The agent config sets
@@ -169,7 +186,7 @@ An Antigravity CLI config can be added once its headless flags are verified.
 | Login | `gemini`, "Sign in with Google", with `NO_BROWSER=true` | The CLI's own error messages recommend `NO_BROWSER=true` for manual authentication (link + code). Not run with a real account |
 | Login check | none | There is no status command. A logged-out run exits 41 with "Please set an Auth method", which Thinair turns into the login hint |
 | Token login | `GEMINI_API_KEY` | The documented headless method |
-| Install | `npm install -g @google/gemini-cli@0.67.0` | Needs Node.js 20+ |
+| Install | `npm install -g @google/gemini-cli@0.74.1` | Needs Node.js 20+ |
 
 Optional settings that only exist in `settings.json` (put them in
 `/thinair-auth/.gemini/settings.json`): `privacy.usageStatisticsEnabled`,
@@ -235,7 +252,7 @@ the built-in ACP variants use your existing logins (`thinair auth claude` / `thi
 
 | Built-in | Package / command | Verified (2026-11-06) |
 |---|---|---|
-| `claude-acp` | `@agentclientprotocol/claude-agent-acp@0.95.0` (the maintained adapter; `@zed-industries/claude-agent-acp` is deprecated) + Claude Code 2.1.311 for login and `claude auth status`; command `claude-agent-acp` | Logged out: `initialize` OK (agentInfo `@agentclientprotocol/claude-agent-acp 0.95.0`), `session/prompt` -> `-32000 Authentication required`. With a fake API key behind the allowlist it only tunnelled to `api.anthropic.com`, then reported the invalid key |
+| `claude-acp` | `@agentclientprotocol/claude-agent-acp@0.120.1` (the maintained adapter; `@zed-industries/claude-agent-acp` is deprecated) + Claude Code 2.1.358 for login and `claude auth status`; command `claude-agent-acp` | Logged out: `initialize` OK (agentInfo `@agentclientprotocol/claude-agent-acp 0.95.0`), `session/prompt` -> `-32000 Authentication required`. With a fake API key behind the allowlist it only tunnelled to `api.anthropic.com`, then reported the invalid key |
 | `gemini-acp` | Gemini CLI 0.67.0, `gemini --acp` (`--experimental-acp` is the deprecated spelling, per `gemini --help`) | Logged out: `initialize` OK (`gemini-cli 0.67.0`, protocol 1), `session/new` -> `-32000 Gemini API key is missing or not configured.`; with a fake key, `session/prompt` fails with "API key not valid" |
 
 Gemini in ACP mode does not need `--skip-trust`: it starts in an untrusted folder and then skips

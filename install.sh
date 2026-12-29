@@ -188,6 +188,53 @@ has_subcommand() { # args...: does the running image know this command? (older p
   docker compose exec -T thinair thinair "$@" --help >/dev/null 2>&1
 }
 
+# ---- checks and starting --------------------------------------------------------------------
+free_disk_gb() { df -Pk "$1" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 1048576 }'; }
+
+check_resources() { # warn early, in plain words; nothing here stops the install
+  disk="$(free_disk_gb .)"
+  if [ -n "$disk" ] && [ "$disk" -lt 3 ]; then
+    say "Warning: only ${disk} GB of disk is free here. Projects and images need more; free some space"
+    say "  (for example 'docker system prune') if a job fails with 'no space left on device'."
+  fi
+  mem="$(docker info --format '{{.MemTotal}}' 2>/dev/null || true)"
+  case "$mem" in
+    "" | *[!0-9]*) ;;
+    *)
+      if [ "$mem" -lt 900000000 ]; then
+        say "Warning: Docker has less than 1 GB of memory. Add swap or memory, or jobs may be stopped."
+      fi
+      ;;
+  esac
+}
+
+start_thinair() { # up, and explain the one failure people actually hit
+  if docker compose -f "$COMPOSE_FILE_NAME" up -d --remove-orphans "$@" >up.log 2>&1; then
+    cat up.log
+    rm -f up.log
+    return 0
+  fi
+  cat up.log
+  if grep -qE 'port is already allocated|address already in use|ports are not available' up.log; then
+    die "Port $(env_value THINAIR_PORT) is already used by another program on this machine.
+Run this again with another one, for example:  THINAIR_PORT=8081 sh install.sh
+(with curl: ... | THINAIR_PORT=8081 sh)"
+  fi
+  die "Docker could not start Thinair (see above)."
+}
+
+check_published() { # the health check runs inside the container: also make sure the port is out
+  case "$(docker compose port thinair 8080 2>/dev/null || true)" in
+    "" | *:0) start_thinair --force-recreate ;;
+  esac
+}
+
+signin_link() { # port: a one-time link for this machine's browser, or nothing
+  has_subcommand qr || return 0
+  docker compose exec -T thinair thinair qr --url "http://localhost:$1" 2>/dev/null |
+    sed -n 's/^Or open: //p' | head -n 1
+}
+
 wait_healthy() {
   i=0
   until docker compose exec -T thinair python -c \
@@ -470,6 +517,8 @@ run this again."
 fi
 docker compose version >/dev/null 2>&1 ||
   die "The Docker Compose plugin is missing. See https://docs.docker.com/compose/install/linux/"
+[ "$(docker info --format '{{.OSType}}' 2>/dev/null || echo linux)" != windows ] ||
+  die "Docker is set to Windows containers. Switch Docker Desktop to Linux containers and run this again."
 say "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?'), $(docker compose version --short 2>/dev/null || echo 'compose')"
 
 if [ "$MODE" = runner ]; then
@@ -482,6 +531,7 @@ fi
 mkdir -p "$DIR"
 cd "$DIR"
 umask 077 # settings files hold secrets
+check_resources
 
 # ---- files ------------------------------------------------------------------------------------
 step "Downloading $COMPOSE_FILE_NAME into $DIR"
@@ -503,6 +553,10 @@ NEW_TOKEN=""
 if [ "$MODE" = server ]; then
   if [ -f .env ]; then
     say "Keeping your settings in $DIR/.env"
+    if [ -n "${THINAIR_PORT:-}" ] && [ "$THINAIR_PORT" != "$(env_value THINAIR_PORT)" ]; then
+      set_env THINAIR_PORT "$THINAIR_PORT"
+      say "Using port $THINAIR_PORT from now on."
+    fi
   else
     NEW_TOKEN="$(random_token)"
     cat >.env <<EOF
@@ -515,6 +569,11 @@ THINAIR_PORT=${THINAIR_PORT:-8080}
 THINAIR_MAX_CONCURRENT_JOBS=1
 EOF
     say "Created $DIR/.env with a new admin token"
+    disk="$(free_disk_gb .)"
+    if [ -n "$disk" ] && [ "$disk" -lt 10 ]; then
+      set_env THINAIR_AGENT_TOOLS slim
+      say "Only ${disk} GB free: agents will use the small image (THINAIR_AGENT_TOOLS=slim in .env)."
+    fi
   fi
 else
   if [ -f .env.runner ]; then
@@ -553,7 +612,7 @@ if ! docker compose -f "$COMPOSE_FILE_NAME" pull; then
 fi
 
 step "Starting Thinair"
-docker compose -f "$COMPOSE_FILE_NAME" up -d --remove-orphans
+start_thinair
 
 if [ "$MODE" = runner ]; then
   i=0
@@ -569,6 +628,7 @@ if [ "$MODE" = runner ]; then
   exit 0
 fi
 
+check_published
 wait_healthy
 port="$(env_value THINAIR_PORT)"
 # Set up on the first install (or whenever THINAIR_PHONE is given); on later runs only follow a
@@ -628,7 +688,13 @@ if [ -n "$domain" ] && [ -n "$public" ]; then
   say "or allow only your own IP address to ports 80 and 443 in your provider's firewall."
 fi
 say ""
-if [ -n "$NEW_TOKEN" ] && [ -z "$public" ]; then
+link=""
+[ -n "$public" ] || [ -z "$NEW_TOKEN" ] || link="$(signin_link "${port:-8080}")"
+if [ -n "$link" ]; then
+  say "  Sign in:   $link"
+  say "             (open it in this machine's browser; works once, for 10 minutes)"
+  say "  Token:     THINAIR_ADMIN_TOKEN in $DIR/.env (for later)"
+elif [ -n "$NEW_TOKEN" ] && [ -z "$public" ]; then
   say "  Token:     $NEW_TOKEN"
   say "             (log in with it; it is also saved in $DIR/.env)"
 else

@@ -27,6 +27,7 @@ BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
 ACP_DRIVER = (Path(__file__).resolve().parent / "acp_driver.js").read_text(encoding="utf-8")
 TASK = "{task}"
 _ID = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+_CHOICE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 _ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\{[a-z_]+\}")
 _HOST = re.compile(r"^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
@@ -165,6 +166,16 @@ class AgentConfig(_Strict):
     # Thinair's driver (acp_driver.js, needs Node) sends the task. Output format is then "acp".
     protocol: Literal["cli", "acp"] = "cli"
     command: list[str] = Field(min_length=1)
+    # What a person may pick per task. `model_args` / `effort_args` are appended to `command`,
+    # with "{model}" / "{effort}" replaced by the choice. Empty = the CLI's own default only.
+    models: list[str] = Field(default_factory=list)
+    model_args: list[str] = Field(default_factory=list)
+    efforts: list[str] = Field(default_factory=list)
+    effort_args: list[str] = Field(default_factory=list)
+    # Appended when a reply continues an earlier run; "{session}" = the id that run reported.
+    resume_args: list[str] = Field(default_factory=list)
+    # Ask the agent to leave a commit message for its change (agents/commit_note.py).
+    commit_note: bool = False
     env: dict[str, str] = Field(default_factory=dict)
     auth: AuthConfig
     output: Literal["stream-json", "codex-json", "gemini-stream-json", "acp", "text"] = "text"
@@ -208,6 +219,20 @@ class AgentConfig(_Strict):
                 raise ValueError(f'command: unknown placeholder in {arg!r}; only "{{task}}" works')
         return self
 
+    @model_validator(mode="after")
+    def _choices(self) -> "AgentConfig":
+        for what, values, args in (
+            ("model", self.models, self.model_args),
+            ("effort", self.efforts, self.effort_args),
+        ):
+            if bool(values) != bool(args):
+                raise ValueError(f"{what}s and {what}_args go together")
+            if args and (self.protocol == "acp" or f"{{{what}}}" not in " ".join(args)):
+                raise ValueError(f'{what}_args: needs "{{{what}}}" and a CLI agent')
+            if any(not _CHOICE.match(v) for v in values):
+                raise ValueError(f"{what}s: letters, digits, dots, dashes, colons and slashes")
+        return self
+
     @field_validator("auth")
     @classmethod
     def _shared(cls, v: AuthConfig) -> AuthConfig:
@@ -248,14 +273,28 @@ class AgentConfig(_Strict):
     def auth_hint(self) -> str:
         return self.auth.hint.replace("{id}", self.id)
 
-    def argv(self, task: str) -> list[str]:
+    def argv(
+        self,
+        task: str,
+        model: str | None = None,
+        effort: str | None = None,
+        session: str | None = None,
+    ) -> list[str]:
         """The command with the task as one argument. A task starting with '-' gets a leading
         space so the agent's option parser can never read it as a flag."""
         safe = f" {task}" if task.startswith("-") else task
         if self.protocol == "acp":
             # `node -e` stops option parsing at "--"; the driver reads [task, *command].
             return ["node", "-e", ACP_DRIVER, "--", task, *self.command]
-        return [safe if a == TASK else a for a in self.command]
+        out = [safe if a == TASK else a for a in self.command]
+        # Only listed values reach the command line (the API checks too).
+        if model in self.models:
+            out += [a.replace("{model}", model) for a in self.model_args]
+        if effort in self.efforts:
+            out += [a.replace("{effort}", effort) for a in self.effort_args]
+        if session and _CHOICE.match(session):
+            out += [a.replace("{session}", session) for a in self.resume_args]
+        return out
 
 
 def parse_agent(text: str, source: str = "<string>") -> AgentConfig:

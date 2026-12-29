@@ -19,6 +19,7 @@ from thinair.api import (
     routes,
     runner_api,
     setup_api,
+    usage_api,
 )
 from thinair.api.web import mount_web
 from thinair.auth import bootstrap_admin_token
@@ -133,6 +134,7 @@ def create_app(
     app.include_router(setup_api.router)
     app.include_router(push_api.router)
     app.include_router(devices_api.router)
+    app.include_router(usage_api.router)
     app.include_router(setup_api.open_router)
     app.include_router(runner_api.admin_router)
     app.include_router(runner_api.runner_router)

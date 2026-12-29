@@ -116,7 +116,7 @@ async function showChanges(id) {
       }),
     );
     for (const d of $("diff-list").querySelectorAll("details[open]")) renderFileBody(d, files[Number(d.dataset.file)], Number(d.dataset.file));
-    show("diff-jump", diffState.targets.length > 0);
+    show("diff-jump", diffState.targets.length > 1);
   }
   if (r.diff_stat && r.diff_stat.truncated) show("changes-truncated");
   const wrap = recall("thinair.diff.wrap") !== "0";
@@ -212,14 +212,167 @@ async function renderChangesBar(id, job, r) {
 }
 
 // ---- result card on a finished agent job -------------------------------------------------------
+function fmtCount(n) {
+  if (n >= 1e6) return `${+(n / 1e6).toFixed(1)}M`;
+  return n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(n);
+}
+
+// What the run used, in the agent's own numbers ("" if it reported nothing).
+function usageLine(u) {
+  if (!u) return "";
+  const parts = [
+    ["input_tokens", "in"],
+    ["output_tokens", "out"],
+    ["cache_read_tokens", "cached"],
+  ]
+    .filter(([k]) => u[k])
+    .map(([k, label]) => `${fmtCount(u[k])} ${label}`);
+  if (parts.length) parts[0] = `Tokens: ${parts[0]}`;
+  if (u.models) parts.push(u.models.join(", "));
+  return parts.join(", ");
+}
+
+// Thinair's own run of the tests, apart from whatever the agent says. Only "passed" is green.
+const TEST_STATES = {
+  passed: ["ok", "Tests passed"],
+  failed: ["fail", "Tests failed"],
+  no_tests: ["warn", "No tests found, so nothing was checked"],
+  could_not_run: ["warn", "The tests could not run, so nothing was checked"],
+  timed_out: ["warn", "The tests took too long, so nothing was checked"],
+  no_summary: ["warn", "The test run stopped without reporting, so nothing was checked"],
+};
+
+const CLEAN_STATES = {
+  passed: ["ok", "Passed in a clean copy"],
+  failed: ["fail", "Failed in a clean copy"],
+  no_tests: ["warn", "No tests in a clean copy, so nothing was checked"],
+  could_not_run: ["warn", "The clean copy could not be tested"],
+  timed_out: ["warn", "The clean copy took too long to test"],
+  no_summary: ["warn", "The tests in a clean copy stopped without reporting"],
+};
+
+// What to know before sending this change on, or "".
+function testDoubt(t, clean) {
+  if (!t) return "";
+  const doubts = [];
+  if (clean && clean.state !== "passed") {
+    const said = (CLEAN_STATES[clean.state] || CLEAN_STATES.could_not_run)[1].toLowerCase();
+    doubts.push(clean.state === "failed" ? `it ${said}` : said);
+  }
+  else if (!clean && t.state !== "passed" && TEST_STATES[t.state]) doubts.push(TEST_STATES[t.state][1].toLowerCase());
+  if (t.tests_changed && t.tests_changed.length) doubts.push("the agent changed the tests");
+  else if (t.test_config_changed && t.test_config_changed.length) doubts.push("test settings may have changed");
+  // A clean copy doesn't have the workspace's edited packages.
+  if (t.installed_changed && !clean) doubts.push("installed packages were changed");
+  return doubts.length ? `Before you send this: ${doubts.join(", and ")}.` : "";
+}
+
+// The clean-copy verdict, or the button that asks for one.
+function cleanProof(id, r) {
+  const stat = r.diff_stat || {};
+  const clean = stat.clean;
+  const job = r.check_job;
+  const parts = [];
+  if (job && !job.finished) {
+    return [el("p", {}, "Testing in a clean copy… ", el("a", { href: `#/job/${job.id}`, text: "follow it" }))];
+  }
+  const err = el("p", { class: "error", role: "alert", hidden: "" });
+  const button = (text, newDependencies) => {
+    const b = el("button", { type: "button", class: "secondary", text });
+    b.addEventListener("click", async () => {
+      if (newDependencies && !window.confirm("This installs the dependencies the agent chose, which runs their install scripts in a sandbox with internet access. Continue?")) return;
+      b.disabled = true;
+      err.hidden = true;
+      try {
+        const made = await api(`/api/jobs/${id}/check`, { method: "POST", body: JSON.stringify({ new_dependencies: newDependencies }) });
+        location.hash = `#/job/${made.id}`;
+      } catch (e) {
+        b.disabled = false;
+        if (!(e instanceof AuthError)) {
+          err.textContent = e.message;
+          err.hidden = false;
+        }
+      }
+    });
+    return el("div", { class: "actions" }, b);
+  };
+  const changedDeps = !!(stat.tests && stat.tests.dependencies_changed);
+  if (clean) {
+    const [tone, words] = CLEAN_STATES[clean.state] || CLEAN_STATES.could_not_run;
+    parts.push(el("p", { class: "proof" }, el("span", { class: `dot ${tone}`, "aria-hidden": "true" }), el("strong", { text: words })));
+    const note = (text) => parts.push(el("p", { class: "hint", text }));
+    if (clean.why) note(clean.why);
+    if (clean.before === "failed") note("They already failed before this change.");
+    else if (clean.before === "passed") note("They passed before this change.");
+    if (clean.new_dependencies) note("Tested with the dependencies the change asks for.");
+    else if (changedDeps) note("Dependencies changed, so this was tested with the old ones.");
+    parts.push(
+      el("details", {}, el("summary", { text: "What a clean copy means" }),
+        el("p", { class: "hint", text: "A fresh copy of the project at the starting commit, with only the change in the diff added. Anything built while installing was built from the original code. It rules out changes the diff doesn't show. It is not proof: review the change." }),
+        clean.output && clean.output.length ? el("pre", { class: "tail", text: clean.output.join("\n") }) : ""),
+    );
+  } else if (r.has_patch) {
+    parts.push(button("Check in a clean copy", false));
+  }
+  if (changedDeps && r.has_patch && !(clean && clean.new_dependencies)) {
+    parts.push(button("Check with the new dependencies", true));
+  }
+  parts.push(err);
+  return parts;
+}
+
+function testProof(t) {
+  if (!t || !TEST_STATES[t.state]) return [];
+  const [tone, words] = TEST_STATES[t.state];
+  const parts = [el("p", { class: "proof" }, el("span", { class: `dot ${tone}`, "aria-hidden": "true" }), el("strong", { text: words }))];
+  const note = (text) => parts.push(el("p", { class: "hint", text }));
+  if (t.state === "passed") note("Run on the copy the agent worked in.");
+  if (t.before === "failed") note("They already failed before this change.");
+  else if (t.before === "passed") note("They passed before this change.");
+  if (t.tests_changed && t.tests_changed.length) {
+    note(`The agent also changed the tests: ${t.tests_changed.join(", ")}. Check those first.`);
+  }
+  const config = (t.test_config_changed || []).filter((p) => !(t.tests_changed || []).includes(p));
+  if (config.length) note(`Files that can change how tests run were edited: ${config.join(", ")}.`);
+  if (t.installed_changed) {
+    note("Installed packages were changed during the task. The diff doesn't show that, and it can change what the tests do.");
+  }
+  if (t.dependencies_changed) note("Dependency files changed; they were not reinstalled before testing.");
+  parts.push(
+    el("details", {}, el("summary", { text: "How it was checked" }),
+      el("p", { class: "hint", text: `Thinair ran "${t.command}" on the changed copy (${t.seconds}s).` }),
+      el("p", { class: "hint", text: "The agent could write to that copy, including installed packages, so a pass is good evidence but not proof. Review the change." }),
+      t.output && t.output.length ? el("pre", { class: "tail", text: t.output.join("\n") }) : ""),
+  );
+  return parts;
+}
+
 function resultCard(id, job, r) {
   const stat = r.diff_stat || {};
   const files = stat.files || 0;
   const card = el("div", { class: "result-card" }, el("h2", { text: "Result" }));
-  if (r.summary) card.append(el("p", { class: "summary", text: r.summary }));
-  const facts = [`${files} file${files === 1 ? "" : "s"} changed`, `+${stat.insertions || 0}`, `−${stat.deletions || 0}`];
-  if (stat.cost_usd != null) facts.push(`≈ $${Number(stat.cost_usd).toFixed(2)} reported by the agent`);
-  card.append(el("p", { class: "stat", text: facts.join("  ·  ") }));
+  // Thinair's own verdict first; what the agent says about its work comes after, as its words.
+  card.append(...testProof(stat.tests));
+  if (stat.tests && job && job.status === "succeeded") card.append(...cleanProof(id, r));
+  if (stat.tests && stat.tests.state !== "passed" && /\b(tests?|all)\b[^.\n]*\bpass/i.test(r.summary || "")) {
+    const run = stat.tests.state === "failed" ? "says they failed" : "could not confirm it";
+    card.append(el("p", { class: "warn", text: `The agent says tests pass. Thinair's own run ${run}.` }));
+  }
+  if (r.summary) {
+    card.append(el("p", { class: "caption section-label", text: "The agent's summary" }),
+      el("div", { class: "summary" }, markdown(r.summary)));
+  }
+  const facts = [`${files} file${files === 1 ? "" : "s"} changed`, `+${stat.insertions || 0} −${stat.deletions || 0}`];
+  if (stat.cost_usd != null) facts.push(`about $${Number(stat.cost_usd).toFixed(2)}`);
+  card.append(el("p", { class: "stat", text: facts.join(", ") }));
+  const used = usageLine(stat.usage);
+  if (used) {
+    card.append(
+      el("details", {}, el("summary", { text: "What it used" }),
+        el("p", { class: "stat", text: used }),
+        el("p", { class: "hint", text: "Reported by the agent. The cost is its estimate, not a bill." })),
+    );
+  }
   if (r.diff) {
     card.append(el("div", { class: "actions" }, el("a", { class: "button", href: `#/job/${id}/changes`, text: "Review changes" })));
   } else {

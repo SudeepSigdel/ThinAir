@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Thinair</title>
   <meta name="description" content="Run coding agents and resource profiles on your repos from your phone.">
-  <meta name="theme-color" content="#0b1220">
+  <meta name="theme-color" content="#141613">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Thinair">
   <link rel="manifest" href="/manifest.webmanifest">
@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/format.js" defer></script>
   <script src="/static/diff.js" defer></script>
+  <script src="/static/md.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/views-jobs.js" defer></script>
   <script src="/static/views-account.js" defer></script>
@@ -71,8 +72,24 @@
         <svg id="pair-qr" class="qr" role="img" aria-label="QR code to sign a phone in" xmlns="http://www.w3.org/2000/svg"></svg>
         <p class="muted">No camera? Open <span id="pair-url"></span> and enter:</p>
         <p class="code-short" id="pair-short"></p>
+        <p class="error" id="pair-url-insecure" hidden>That address is not encrypted. Use it only
+          on a network you trust.</p>
       </div>
       <p class="error" id="devices-error" role="alert" hidden></p>
+    </section>
+
+    <!-- Usage -->
+    <section id="view-usage" hidden>
+      <a href="#/settings" class="back">‹ Settings</a>
+      <h1>Usage</h1>
+      <div id="usage-range" class="tabs" role="group" aria-label="Period">
+        <button type="button" class="tab" data-days="1" aria-pressed="false">Today</button>
+        <button type="button" class="tab" data-days="7" aria-pressed="false">7 days</button>
+        <button type="button" class="tab" data-days="30" aria-pressed="true">30 days</button>
+      </div>
+      <div id="usage-body"></div>
+      <p class="muted">Numbers are what the agents reported. Cost is their estimate at API prices, not a bill.</p>
+      <p class="error" id="usage-error" role="alert" hidden></p>
     </section>
 
     <!-- People (admins) -->
@@ -121,7 +138,7 @@
     </section>
 
     <!-- Notifications banner (Projects and a running job) -->
-    <aside id="push-banner" class="setup-card" hidden>
+    <aside id="push-banner" class="notice" hidden>
       <strong>Get told when it's done</strong>
       <p id="push-text" class="muted">One notification when a job finishes or needs your answer.</p>
       <ol id="push-ios" class="muted" hidden>
@@ -337,63 +354,102 @@
     </section>
 
     <!-- Login -->
+    <section id="view-pair-confirm" hidden>
+      <h1>Sign in this device?</h1>
+      <p>You opened a one-time sign-in link for this Thinair server.</p>
+      <p class="error" id="pair-insecure" hidden>This address is not encrypted. Others on the
+        network could read your sign-in. Use it only on a network you trust.</p>
+      <button type="button" id="pair-confirm">Sign in</button>
+    </section>
+
     <section id="view-login" hidden>
       <h1>Log in</h1>
-      <p class="muted">Paste the admin token shown when the server first started (or one from
-        <code>thinair token create</code>).</p>
+      <form id="pair-form" autocomplete="off">
+        <label for="pair-code">Code from <code>thinair qr</code></label>
+        <input id="pair-code" type="text" maxlength="40" autocapitalize="characters"
+               autocomplete="off" spellcheck="false" placeholder="K7QM-2XVD">
+        <button type="submit" >Sign in with the code</button>
+        <p class="error" id="pair-error" role="alert" hidden></p>
+      </form>
+      <h2>Or use a token</h2>
+      <p class="muted">The one shown when the server first started, or from
+        <code>thinair token create</code>.</p>
       <form id="login-form" autocomplete="off">
         <label for="token">Token</label>
         <input id="token" name="token" type="password" required autocomplete="current-password"
                placeholder="thinair_…">
-        <button type="submit">Log in</button>
+        <button type="submit" class="secondary">Log in</button>
         <p class="error" id="login-error" role="alert" hidden></p>
-      </form>
-      <form id="pair-form" autocomplete="off">
-        <h2>Or use a code</h2>
-        <label for="pair-code">Code from <code>thinair qr</code></label>
-        <input id="pair-code" type="text" maxlength="40" autocapitalize="characters"
-               autocomplete="off" spellcheck="false" placeholder="K7QM-2XVD">
-        <button type="submit" class="secondary">Sign in with the code</button>
-        <p class="error" id="pair-error" role="alert" hidden></p>
       </form>
     </section>
 
     <!-- Home: projects + recent jobs -->
     <section id="view-home" hidden>
-      <div class="row">
-        <h1>Projects</h1>
-      </div>
-      <div id="setup-card" class="setup-card" hidden>
+      <form id="quick-form" autocomplete="off" hidden>
+        <h1><label for="quick-task">What should the agent do?</label></h1>
+        <textarea id="quick-task" rows="3" required placeholder="Fix the failing date test"></textarea>
+        <div class="quick-row">
+          <select id="quick-repo" aria-label="Project"></select>
+          <button type="submit" id="quick-start">Start</button>
+        </div>
+        <p class="hint" id="quick-hint"></p>
+        <p id="quick-signin" class="warn" hidden><span id="quick-signin-text"></span> <a id="quick-signin-link" href="#">Sign in</a></p>
+        <p class="error" id="quick-error" role="alert" hidden></p>
+      </form>
+
+      <div id="setup-card" class="notice" hidden>
         <strong>Finish setting up</strong> <span id="setup-card-count" class="muted"></span>
         <p id="setup-card-next"></p>
         <div class="actions">
           <a id="setup-card-go" class="button" href="#/setup">Continue</a>
-          <button id="setup-card-dismiss" class="link" type="button">Dismiss</button>
+          <button id="setup-card-dismiss" class="link" type="button">Not now</button>
         </div>
       </div>
-      <ul id="repos" class="jobs"></ul>
-      <p id="pick-github-box" hidden><a id="pick-github" class="button" href="#/setup/project">Choose from your GitHub repositories</a></p>
-      <div id="repos-empty" hidden>
-        <p class="muted">No projects yet. A project is a GitHub repository Thinair can work on.</p>
-        <a id="first-project" class="button" href="#/setup/project">Add your first project</a>
-      </div>
-      <form id="add-repo-form" class="inline-form" autocomplete="off">
-        <label for="repo-url">Add a project</label>
-        <div class="inline">
-          <input id="repo-url" name="url" type="url" required inputmode="url"
-                 placeholder="https://github.com/owner/repo" autocapitalize="off" spellcheck="false">
-          <button type="submit" id="add-repo">Add</button>
-        </div>
-        <p class="error" id="repo-error" role="alert" hidden></p>
-      </form>
 
-      <div class="row">
-        <h2>Recent jobs</h2>
-        <button id="refresh" class="link" type="button">Refresh</button>
+      <div id="busy" hidden>
+        <h2>In progress</h2>
+        <ul id="jobs" class="jobs"></ul>
       </div>
-      <ul id="jobs" class="jobs"></ul>
-      <p id="jobs-empty" class="muted" hidden>No jobs yet.</p>
+
+      <h2>Projects</h2>
+      <ul id="repos" class="jobs"></ul>
+      <div id="repos-empty" hidden>
+        <p class="muted">No projects yet. A project is a GitHub repository the agent can work on.</p>
+        <a id="first-project" class="button" href="#/setup/project">Add your first project</a>
+        <p><a href="#/sample">See what a finished task looks like</a></p>
+      </div>
+      <details id="add-box">
+        <summary>Add a project</summary>
+        <p id="pick-github-box" hidden><a id="pick-github" class="button" href="#/setup/project">Choose from your GitHub repositories</a></p>
+        <form id="add-repo-form" class="inline-form" autocomplete="off">
+          <label for="repo-url">Or paste its address</label>
+          <div class="inline">
+            <input id="repo-url" name="url" type="url" required inputmode="url"
+                   placeholder="https://github.com/owner/repo" autocapitalize="off" spellcheck="false">
+            <button type="submit" id="add-repo">Add</button>
+          </div>
+          <p class="error" id="repo-error" role="alert" hidden></p>
+        </form>
+      </details>
       <p id="health-link-box" class="muted" hidden><a href="#/settings/health">Setup health</a></p>
+    </section>
+
+    <!-- A made-up result to look around with no account. Plain markup: it calls nothing. -->
+    <section id="view-sample" hidden>
+      <a href="#/" class="back">‹ Projects</a>
+      <p class="notice"><strong>This is a sample.</strong> No agent ran, no code was read and nothing was sent anywhere.</p>
+      <h1>Make the date test stop failing at midnight</h1>
+      <p class="muted">A real task looks like this once the agent has finished.</p>
+      <h2>Thinair's check</h2>
+      <p class="proof"><span class="dot ok" aria-hidden="true"></span><strong>Tests passed</strong></p>
+      <p class="hint">Thinair runs your project's tests itself, on the copy the agent worked in. A pass is good evidence, not proof.</p>
+      <h2>The agent's summary</h2>
+      <p>The test read the clock twice. It now takes one reading and passes it in.</p>
+      <h2>The change</h2>
+      <pre class="tail">- assert report_date() == date.today()
++ now = datetime(2030, 1, 1, 23, 59)
++ assert report_date(now) == now.date()</pre>
+      <p class="hint">On a real task you review every line, then choose whether to open a pull request.</p>
     </section>
 
     <!-- One project: new job + its jobs + settings -->
@@ -411,6 +467,16 @@
                     placeholder="Fix the failing tests"></textarea>
           <label for="agent">Agent</label>
           <select id="agent" name="agent_id"></select>
+          <div id="model-fields" class="pair" hidden>
+            <div id="model-box">
+              <label for="model">Model</label>
+              <select id="model" name="model"></select>
+            </div>
+            <div id="effort-box">
+              <label for="effort">Effort</label>
+              <select id="effort" name="effort"></select>
+            </div>
+          </div>
           <label class="check"><input type="checkbox" id="opt-chat"> Keep the conversation open
             <small class="muted" id="opt-chat-help">Reply to the agent while it works.</small></label>
           <label class="check"><input type="checkbox" id="opt-ask"> Ask me before it acts
@@ -464,8 +530,15 @@
         <button id="cancel" type="button" class="danger" hidden>Cancel</button>
         <button id="retry" type="button" hidden>Run again</button>
       </div>
+      <details id="steps-box" hidden>
+        <summary id="steps-sum">Steps</summary>
+        <ol id="steps" class="steplist"></ol>
+      </details>
 
-      <blockquote id="job-task" hidden></blockquote>
+      <details id="job-task-box" hidden>
+        <summary>Full task</summary>
+        <blockquote id="job-task"></blockquote>
+      </details>
 
       <div id="report" hidden></div>
       <div id="agent-result" hidden></div>
@@ -486,6 +559,15 @@
           <p class="error" id="reply-error" role="alert" hidden></p>
         </form>
       </div>
+
+      <form id="follow-form" class="composer" hidden autocomplete="off">
+        <label for="follow" class="visually-hidden">Reply</label>
+        <textarea id="follow" rows="2" maxlength="10000" required placeholder="Reply to keep going"></textarea>
+        <div class="composer-actions">
+          <button type="submit" id="send-follow">Send</button>
+        </div>
+        <p class="error" id="follow-error" role="alert" hidden></p>
+      </form>
 
       <div id="runs-box">
         <h2>Test runs</h2>

@@ -34,6 +34,7 @@ from thinair.sandbox.spec import (
 )
 
 LineCallback = Callable[[str], None]
+STATS_GRACE_S = 0.2
 MAX_LINE_CHARS = 8192
 # Most of one unfinished line kept in memory (4 bytes per shown character, plus room for a secret).
 MAX_LINE_BYTES = 64 * 1024
@@ -532,8 +533,12 @@ class SandboxManager:
                     state = container.attrs.get("State", {})
                     if state.get("OOMKilled"):
                         break
-            for t in threads:
-                t.join(timeout=5)
+            # The output must be complete, so wait for it. The statistics are only a fallback for
+            # profiles and Docker ends that stream seconds after the container has exited:
+            # waiting for it added 5 s to every container of every job.
+            logs, sampler = threads
+            logs.join(timeout=5)
+            sampler.join(timeout=STATS_GRACE_S)
             return SandboxResult(
                 exit_code=state.get("ExitCode"),
                 oom_killed=bool(state.get("OOMKilled")),

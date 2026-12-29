@@ -9,12 +9,13 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlmodel import select
 
-from thinair import setup_state
+from thinair import setup_state, textsafe
+from thinair.agents.notices import DATA_NOTICES, choice_name
 from thinair.db.models import EventType, Job, JobKind, JobStatus, Repo, utcnow
 from thinair.db.session import session_scope
 from thinair.jobs.events import TERMINAL_STATUSES, EventStore
@@ -38,9 +39,20 @@ class JobContext:
     job: Job
     repo: Repo
     events: EventStore
+    step_starts: list[tuple[str, float]] = field(default_factory=list)
 
     def log(self, line: str, stream: str = "output") -> None:
-        self.events.emit(self.job.id, EventType.LOG, {"line": line}, stream)
+        data = {"line": str(line)}
+        if step := getattr(line, "step", None):
+            data["step"] = step
+            self.step_starts.append((step, time.monotonic()))
+        self.events.emit(self.job.id, EventType.LOG, data, stream)
+
+    def step_seconds(self) -> dict[str, float]:
+        """How long each step so far took (the last one: up to now)."""
+        ends = [t for _, t in self.step_starts[1:]] + [time.monotonic()]
+        pairs = zip(self.step_starts, ends, strict=True)
+        return {name: round(end - start, 1) for (name, start), end in pairs}
 
     def emit(self, type_: EventType, data: dict[str, Any]) -> None:
         self.events.emit(self.job.id, type_, data)
@@ -152,10 +164,14 @@ class JobService:
         task: str | None = None,
         agent_id: str | None = None,
         ref: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
         limits: dict[str, Any] | None = None,
         user_id: str | None = None,
         interactive: bool = False,
         ask_permissions: bool = False,
+        parent_job_id: str | None = None,
+        commit_sha: str | None = None,
     ) -> Job:
         """Create a queued job owned by `user_id` (None = the owner). Raises PrepareError for a
         bad repo URL or ref."""
@@ -171,6 +187,9 @@ class JobService:
             refusal = too_many_jobs(s, user_id)
             if refusal:
                 raise PrepareError("too_many_jobs", refusal)
+            notice = DATA_NOTICES.get(agent_id or "") if kind == JobKind.AGENT else None
+            if notice and setup_state.get(s, user_id, choice_name(agent_id)) is None:
+                raise PrepareError("consent_needed", notice)
             repo = find_repo(s, source.url)
             if repo is None:
                 name = source.url.split("/")[-1].removesuffix(".git")
@@ -183,9 +202,13 @@ class JobService:
                 task=task,
                 agent_id=agent_id,
                 ref=ref,
+                model=model,
+                effort=effort,
                 limits=limits or {},
                 user_id=user_id,
                 interactive=interactive,
+                parent_job_id=parent_job_id,
+                commit_sha=commit_sha,
                 ask_permissions=ask_permissions and interactive,
             )
             s.add(job)
@@ -194,17 +217,23 @@ class JobService:
         return self._enqueue(job)
 
     def submit_pr(
-        self, agent_job_id: str, *, title: str | None = None, body: str | None = None
+        self,
+        agent_job_id: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        branch: str | None = None,
     ) -> Job:
         """Queue a `pr` job for a finished agent job. Raises PRError if that isn't possible.
         `title`/`body` are the person's own text; None = generate it from the change."""
         from thinair.db.models import JobResult
-        from thinair.jobs.pr import PRError, check_pr_possible, require_credentials
+        from thinair.jobs.pr import PRError, check_branch, check_pr_possible, require_credentials
         from thinair.users import github_allowed, job_user, too_many_jobs
 
         if JobKind.PR not in self._executors:
             raise PRError("unsupported_job", "Opening pull requests is not available.")
         require_credentials()  # fail fast on the phone instead of in the job log
+        branch = check_branch(branch) if branch else None
         with session_scope() as s:
             parent = s.get(Job, agent_job_id)
             result = s.get(JobResult, agent_job_id)
@@ -236,7 +265,50 @@ class JobService:
                 commit_sha=parent.commit_sha,
                 user_id=parent.user_id,
                 pr_title=title,
+                pr_branch=branch,
                 pr_body=body,
+            )
+            s.add(job)
+            s.commit()
+        return self._enqueue(job)
+
+    def submit_check(self, agent_job_id: str, new_dependencies: bool = False) -> Job:
+        """Queue a clean-copy check of a finished agent job's change."""
+        from thinair.db.models import JobResult
+        from thinair.users import too_many_jobs
+
+        if JobKind.CHECK not in self._executors:
+            raise PrepareError("unsupported_job", "Checking a change is not available.")
+        with session_scope() as s:
+            parent = s.get(Job, agent_job_id)
+            result = s.get(JobResult, agent_job_id)
+            done = parent is not None and parent.kind == JobKind.AGENT
+            if not done or parent.status not in TERMINAL_STATUSES:
+                raise PrepareError("not_checkable", "Only a finished agent task can be checked.")
+            if result is None or not result.patch or not parent.commit_sha:
+                raise PrepareError("not_checkable", "There is no stored change to check.")
+            refusal = too_many_jobs(s, parent.user_id)
+            if refusal:
+                raise PrepareError("too_many_jobs", refusal)
+            active = s.exec(
+                select(Job).where(
+                    Job.parent_job_id == agent_job_id,
+                    Job.kind == JobKind.CHECK,
+                    Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),  # type: ignore[attr-defined]
+                )
+            ).first()
+            if active is not None:
+                raise PrepareError("check_in_progress", "This change is already being checked.")
+            job = Job(
+                repo_id=parent.repo_id,
+                kind=JobKind.CHECK,
+                parent_job_id=parent.id,
+                agent_id=parent.agent_id,
+                task=parent.task,
+                ref=parent.ref,
+                commit_sha=parent.commit_sha,
+                user_id=parent.user_id,
+                new_dependencies=new_dependencies,
             )
             s.add(job)
             s.commit()
@@ -482,7 +554,7 @@ class JobService:
                 return
             job.status = status
             job.error_code = code
-            job.error_message = message
+            job.error_message = textsafe.redact(message) if message else message
             job.finished_at = utcnow()
             s.add(job)
             s.commit()

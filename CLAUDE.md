@@ -232,6 +232,29 @@ and profile the minimum CPU/RAM a project needs to pass its tests.
   One users (2026-06-18); API key or paid plan still works.
 - `test_more_agents_docker.py`: real CLIs, `-test` ids, no account, codex exec run with network off.
 
+## Agent capability, replies, usage (docs/plans/v1-launch.md, phase 0 and part of 1)
+- Agent images are built FROM `thinair-workbench-{python,node}:1` (full official images: git, curl, make, gcc; no
+  apt), install/test/profile sandboxes stay slim. `THINAIR_AGENT_TOOLS=slim` turns it off. Clones use
+  `CLONE_DEPTH=50`. Agents get `GIT_AUTHOR_*`/`GIT_COMMITTER_*`.
+- `AgentConfig.models/model_args`, `efforts/effort_args`, `resume_args` (only claude). Only listed values reach argv.
+  `Job.model`, `Job.effort` (migration 0014).
+- Reply (`POST /api/jobs/{id}/reply`, owner only): a new agent job with `parent_job_id` + the parent's `commit_sha`;
+  executor clones that commit, `apply_patch`es the parent's patch AFTER the baseline (so the diff is cumulative),
+  and resumes `diff_stat["session_id"]` (lives in the login volume) or prefixes a context note. PR branch is the
+  first task's (`first_task_id`), so replies update one PR. Deleting a task reattaches its replies.
+- Usage: `agents/usage.py` -> `diff_stat["usage"]` (Claude `modelUsage` includes subagents; `usage` does not).
+- `md.js`: Markdown to DOM nodes (no HTML strings). Agent list order: plain CLI agents first, "(chat)" (ACP) last.
+- PR branch: `Job.pr_branch` (migration 0015), prefilled by `pr.suggested_branch`. Only `thinair/<first task>` is
+  force-pushed; any other name uses `--force-with-lease` (must be new, or where Thinair last pushed it).
+- Commit messages: `agents/commit_note.py` appends a request to the task (`commit_note: true` in built-in YAML);
+  the agent writes `.git/thinair-commit.txt`; stored in `diff_stat["commit_message"]`; `pr.pr_text` prefers it.
+  Attribution lines are stripped. Usage screen: `GET /api/usage` (`api/usage_api.py`), `#/settings/usage`.
+- CLI versions: `scripts/update_agents.py` (+ `.github/workflows/agent-updates.yml`, weekly PR). Tests read the
+  pinned version from the config, never hard-code it. `claude --resume <unknown>` prints "No conversation found
+  with session ID" -> the executor retries with a context note.
+- Testing gotcha: a killed Docker test run leaves `thinair-ws-<job>` volumes behind; the next run reuses them and
+  diffs come out empty. Remove the leftovers first (never `thinair-auth-claude`).
+
 ## ACP (`src/thinair/agents/acp_driver.js`, phase 3 step 20)
 - `protocol: acp` agents: `argv(task)` = `node -e <ACP_DRIVER> -- <task> <command...>` (node stops option parsing
   at `--`). The driver runs INSIDE the sandbox (no stdin plumbing through Docker needed), speaks ACP v1 to the
@@ -533,6 +556,10 @@ and profile the minimum CPU/RAM a project needs to pass its tests.
   People), `views-diff.js` (review screen, result and PR cards). `sw.js` caches all of them (bump `CACHE` when the list
   changes); `test_web.py` fails if a script isn't in `index.html` and the shell, and bans markup-from-string sinks in ALL
   of them.
+- Design rules (owner: must not look AI-generated, don't overload, plain words): ONE stylesheet layer (no override
+  "theme" block), hairline lists not cards, no shadows except floating things, no gradients or blur, serif only for
+  page titles, no middle-dot meta strings, extras folded in `<details>`. Home = `#quick-form` (task + project),
+  setup notice, unfinished tasks only, projects, add-project folded.
 - Tokens (style.css `:root`, dark under `prefers-color-scheme`): `--bg --surface --surface-2 --line --ink --ink-2 --ink-3
   --accent --accent-ink --accent-soft --ok --warn --danger --danger-ink --info --code-* --add-bg --del-bg`; old names
   (`--fg --muted --card ...`) are aliases. `test_web.py` asserts WCAG AA for ~30 text/background pairs in both modes. Two

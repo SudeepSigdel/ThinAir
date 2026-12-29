@@ -214,12 +214,12 @@ async def fix_images(who: Principal = Depends(require_admin)) -> dict:
     _building.add("images")
 
     async def go() -> None:
-        from thinair.project.prepare import BUILDABLE_IMAGES, ensure_image
+        from thinair.project.prepare import ensure_image, wanted_images
         from thinair.sandbox.manager import SandboxManager
 
         try:
             mgr = SandboxManager()
-            for stack in BUILDABLE_IMAGES:
+            for stack in wanted_images():
                 await ensure_image(mgr, stack, lambda _line: None)
         except Exception as e:  # noqa: BLE001
             log.info("could not prepare the sandbox images (%s)", type(e).__name__)

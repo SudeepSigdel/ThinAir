@@ -526,7 +526,7 @@ def test_a_finished_job_notifies_its_owner_only_and_leaks_nothing_private() -> N
     payload = _decrypt_for(sub, svc.calls[0]["data"])
     n = payload["notification"]
     assert payload["web_push"] == 8030
-    assert n["title"] == "✅ demo: Agent task done"
+    assert n["title"] == "🏁 demo: Agent task finished"
     assert n["body"].splitlines()[0] == "Fix the flaky date test"
     assert n["navigate"] == f"https://h.example/#/job/{job_id}" and n["tag"] == f"job-{job_id}"
     blob = json.dumps(payload)
@@ -608,7 +608,7 @@ def test_telegram_text_is_unchanged_by_the_shared_summary() -> None:
     text = job_message(job_id, "https://h.example/")
     assert (
         text
-        == f"✅ api: Agent task done\nFix the flaky date test\n2 file(s) changed, +5 −1\nhttps://h.example/#/job/{job_id}"
+        == f"🏁 api: Agent task finished\nFix the flaky date test\n2 file(s) changed, +5 −1\nhttps://h.example/#/job/{job_id}"
     )
     assert job_message(job_id, None).endswith("+5 −1")
 

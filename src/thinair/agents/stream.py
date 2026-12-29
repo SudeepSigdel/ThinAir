@@ -112,6 +112,8 @@ def parse_line(line: str, fmt: str = "stream-json") -> list[AgentEvent]:
             return [
                 AgentEvent("auth_error", f"[agent] {msg.get('error')}", {"error": msg.get("error")})
             ]
+        if sub == "thinking_tokens":
+            return []  # a running token estimate, many times a turn (2.1.358)
         return [AgentEvent("log", f"[agent] {sub or 'system'}: {_short(msg, 200)}")]
     if kind == "result":
         data = {
@@ -123,6 +125,8 @@ def parse_line(line: str, fmt: str = "stream-json") -> list[AgentEvent]:
                 "num_turns",
                 "duration_ms",
                 "session_id",
+                "usage",
+                "modelUsage",
             )
             if k in msg
         }

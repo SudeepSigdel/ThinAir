@@ -9,7 +9,8 @@ import pytest
 
 from thinair.agents.cli_adapter import AgentAuthError, CLIAdapter
 from thinair.agents.config import AgentConfig
-from thinair.project.prepare import DirSource, prepare_workspace
+from thinair.jobs import verify
+from thinair.project.prepare import DirSource, _spec, ensure_image, prepare_workspace
 from thinair.sandbox.manager import SandboxManager
 
 FIXTURE = Path(__file__).parent / "fixtures" / "node_app"
@@ -101,6 +102,24 @@ async def test_full_run_streams_events_and_produces_a_clean_diff(mgr, workspace)
     assert r.diff_stat == {"files": 2, "insertions": 2, "deletions": 0}
 
 
+async def test_the_agent_sees_the_projects_history_not_thinairs_snapshot(mgr, workspace) -> None:
+    adapter = CLIAdapter(
+        make_agent(), mgr, "agtest", workspace, host_env={"FAKE_TOKEN": "a-token-value-123"}
+    )
+    await ensure_image(mgr, "git", lambda _: None)
+    await adapter._git(["init", "-q"])
+    await adapter._git(["commit", "-q", "--allow-empty", "-m", "feat: the real history"])
+    await adapter.prepare(lambda _: None)
+
+    assert (await adapter._git(["log", "--format=%s"]))[1] == ["feat: the real history"]
+    code, _ = await adapter._git(["diff", "--cached", "--quiet", "HEAD"])
+    assert code == 0  # nothing staged behind the agent's back
+
+    [_ async for _ in adapter.run("x")]
+    r = adapter.result()
+    assert r.diff_stat["files"] == 2 and "added.txt" in r.diff
+
+
 async def test_passed_through_token_skips_the_check_and_is_masked(mgr, workspace) -> None:
     secret = "s3cret-token-value-123"
     adapter = CLIAdapter(make_agent(), mgr, "agtest", workspace, host_env={"FAKE_TOKEN": secret})
@@ -133,3 +152,62 @@ async def test_failures_are_mapped_to_clear_errors(mgr, workspace, script, code,
     _ = [ev async for ev in adapter.run("x")]
     r = adapter.result()
     assert not r.success and r.error_code == code and fragment in r.error_message
+
+
+async def test_a_reply_starts_from_the_earlier_change_and_adds_to_it(mgr, workspace) -> None:
+    env = {"FAKE_TOKEN": "t" * 10}
+    first = CLIAdapter(make_agent(), mgr, "agtest", workspace, host_env=env)
+    await first.prepare(lambda _: None)
+    _ = [ev async for ev in first.run("one")]
+    patch = first.result().patch
+    assert patch
+
+    fresh = await prepare_workspace(mgr, DirSource(FIXTURE), "agtest2", lambda _: None)
+    try:
+        cfg = make_agent("echo second > second.txt")
+        reply = CLIAdapter(cfg, mgr, "agtest2", fresh, host_env=env)
+        await reply.prepare(lambda _: None)
+        assert await reply.apply_patch(patch)
+        _ = [ev async for ev in reply.run("two")]
+        r = reply.result()
+        assert "added.txt" in r.diff and "second.txt" in r.diff  # both turns
+    finally:
+        mgr.remove_volume(fresh.volume)
+
+
+async def test_the_change_is_checked_by_running_the_projects_tests(mgr, workspace) -> None:
+    adapter = CLIAdapter(
+        make_agent(), mgr, "agtest", workspace, host_env={"FAKE_TOKEN": "a-token-value-123"}
+    )
+    await adapter.prepare(lambda _: None)
+    [_ async for _ in adapter.run("x")]
+    r = adapter.result()
+
+    report = await verify.verify(
+        mgr, "agtest", workspace.volume, workspace.resolved, r.diff, adapter.rewind
+    )
+    assert report["state"] == "passed", report
+
+    broken = workspace.resolved.model_copy(update={"test": "test ! -f added.txt"})
+    report = await verify.verify(mgr, "agtest", workspace.volume, broken, r.diff, adapter.rewind)
+    assert (report["state"], report["before"]) == ("failed", "passed"), report
+
+    # Installed packages don't show in the diff, so a change to them is reported separately.
+    since = adapter.installed_at
+    assert since
+    args = (mgr, "agtest", workspace.volume, workspace.resolved)
+    # This fake agent writes node_modules/junk, which the diff leaves out: that is reported.
+    assert report["installed_changed"] is False  # no `since` was passed above
+    assert await verify.installed_changed(*args, since)
+
+    async def shell(script: str) -> list[str]:
+        res, lines = await mgr.run_capture(
+            _spec("agtest", workspace.volume, workspace.resolved.image, ["sh", "-c", script])
+        )
+        assert res.exit_code == 0, lines
+        return lines
+
+    later = int((await shell("sleep 2; date +%s"))[-1]) - 1
+    assert not await verify.installed_changed(*args, later)  # nothing touched since then
+    await shell("sleep 2; mkdir -p .venv && echo x > .venv/fake.py")
+    assert await verify.installed_changed(*args, later)

@@ -16,7 +16,7 @@ const RESULT_LABELS = {
 const STATUS_LABELS = {
   queued: "Queued",
   running: "Running",
-  succeeded: "Done",
+  succeeded: "Finished",
   failed: "Failed",
   cancelled: "Cancelled",
   timeout: "Timed out",
@@ -29,7 +29,7 @@ let agents = null; // [{id, name}] once loaded
 let isAdmin = false;
 const MAX_DIFF_LINES = 5000;
 // Agent jobs that ended before the agent ran have no result to fetch.
-const RESULT_CODES = new Set([null, "agent_failed", "agent_timeout"]);
+const RESULT_CODES = new Set([null, "agent_failed", "agent_timeout", "agent_usage_limit", "agent_service_busy", "agent_network", "agent_memory"]);
 
 // ---- small helpers -------------------------------------------------------------------------
 function el(tag, props = {}, ...children) {
@@ -115,7 +115,19 @@ function recall(key) {
 // ---- API -----------------------------------------------------------------------------------
 class AuthError extends Error {}
 
+// An agent with a data notice needs one clear yes before its first task, from any screen.
 async function api(path, options = {}) {
+  try {
+    return await request(path, options);
+  } catch (e) {
+    const d = e.detail;
+    if (!d || d.code !== "consent_needed" || !d.agent || !window.confirm(`${e.message}\n\nSend it anyway?`)) throw e;
+    await request(`/api/agents/${encodeURIComponent(d.agent)}/consent`, { method: "POST" });
+    return request(path, options);
+  }
+}
+
+async function request(path, options = {}) {
   const res = await fetch(path, {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
@@ -143,7 +155,7 @@ const permissionTimers = new Set();
 let appMeta = {};
 
 function hideAll() {
-  for (const id of ["loading", "view-login", "view-home", "view-repo", "view-job", "view-agents", "view-signin", "view-github", "view-pick", "view-setup", "view-setup-agent", "view-first", "view-health", "setup-bar", "push-banner", "view-activity", "view-settings", "view-devices", "view-people", "view-changes", "new-msgs", "job-state", "job-conn"]) {
+  for (const id of ["loading", "view-login", "view-pair-confirm", "view-home", "view-repo", "view-job", "view-agents", "view-signin", "view-github", "view-pick", "view-setup", "view-setup-agent", "view-first", "view-health", "setup-bar", "push-banner", "view-activity", "view-settings", "view-devices", "view-people", "view-usage", "view-changes", "view-sample", "new-msgs", "job-state", "job-conn"]) {
     show(id, false);
   }
   if (current.events) current.events.close();
@@ -160,7 +172,7 @@ function showLogin() {
   updateTabbar(false);
   show("who", false);
   show("view-login");
-  $("token").focus();
+  $("pair-code").focus();
 }
 
 async function route() {
@@ -191,11 +203,16 @@ async function route() {
   else if (location.hash === "#/activity") await showActivity();
   else if (location.hash === "#/settings") await showSettings();
   else if (location.hash === "#/settings/devices") await showDevices();
+  else if (location.hash === "#/settings/usage") await showUsage();
   else if (location.hash === "#/settings/people") await showPeople();
   else if (m) await showJob(m[1]);
   else if (r) await showRepo(r[1]);
   else if (signin) await showSignin(signin[1]);
   else if (location.hash === "#/agents") await showAgents();
+  else if (location.hash === "#/sample") {
+    hideAll();
+    show("view-sample");
+  }
   else if (location.hash.split("?")[0] === "#/setup/github") await showGithub();
   else if (location.hash === "#/setup/project") await showPick();
   else if (location.hash === "#/setup") await showSetup();
@@ -211,10 +228,10 @@ async function showHome() {
   show("view-home");
   if (sharedRepo) {
     $("repo-url").value = sharedRepo; // a GitHub link shared into the app: ready to add
+    $("add-box").open = true;
     sharedRepo = null;
   }
   offerPicker();
-  offerNotifications();
   offerSetup();
   show("health-link-box", false); // Setup health lives in Settings now
   skeletonRows("repos");
@@ -228,6 +245,7 @@ function firstLine(text, max = 70) {
 
 function jobLabel(j) {
   if (j.kind === "agent") return firstLine(j.task) || "Agent task";
+  if (j.kind === "check") return "Clean-copy check";
   return j.kind === "pr" ? "Pull request" : "Resource profile";
 }
 
@@ -242,24 +260,122 @@ async function loadRepos() {
   $("repos").replaceChildren(
     ...repos.map((r) => {
       const head = [el("strong", { text: r.name })];
-      if (r.last_job) {
+      // Only what needs a look: a finished job that went well says nothing.
+      if (r.last_job && r.last_job.status !== "succeeded") {
         const chip = el("span");
         setStatus(chip, r.last_job.status);
         head.push(chip);
       }
-      const bits = [];
-      if (r.active_jobs) bits.push(`${r.active_jobs} in progress`);
-      if (r.last_job) bits.push(`${jobLabel(r.last_job)} · ${ago(r.last_job.created_at)}`);
-      else bits.push("No jobs yet");
+      const last = r.last_job ? `${jobLabel(r.last_job)}, ${ago(r.last_job.created_at)}` : "Nothing run yet";
       return el(
         "li",
         {},
         el("a", { href: `#/repo/${r.id}` }, ...head),
-        el("small", { class: "muted", text: bits.join(" · ") }),
+        el("small", { class: "muted", text: last }),
       );
     }),
   );
   show("repos-empty", repos.length === 0);
+  await fillQuickStart(repos);
+}
+
+// ---- is the agent signed in? ----------------------------------------------------------------
+// The server forgets sign-in states when it restarts. Ask before someone starts a task, not after
+// minutes of copying and installing. `false` only when the agent's own check said no.
+const signinChecks = new Map();
+
+function signinMissing(a) {
+  return Boolean(a && a.login && a.login.in_app && a.login.state === "missing");
+}
+
+function checkSignin(a, again = false) {
+  if (!a || !a.login || !a.login.in_app) return Promise.resolve();
+  if (!again && (a.login.state !== "unknown" || signinChecks.has(a.id))) return signinChecks.get(a.id) || Promise.resolve();
+  const p = api(`/api/agents/${a.id}/login/check`, { method: "POST" })
+    .then((r) => {
+      if (r.logged_in !== null) a.login.state = r.logged_in ? "ok" : "missing";
+    })
+    .catch(() => {}); // couldn't tell: the job itself will say
+  signinChecks.set(a.id, p);
+  return p;
+}
+
+// ---- home: start a task without opening its project first ----------------------------------
+let quickRepos = [];
+
+function quickAgent() {
+  const repo = quickRepos.find((r) => r.id === $("quick-repo").value);
+  const wanted = (repo && repo.default_agent_id) || recall("thinair.agent");
+  return (agents || []).find((a) => a.id === wanted) || (agents || [])[0];
+}
+
+function describeQuickStart() {
+  const agent = quickAgent();
+  $("quick-start").textContent = "Start";
+  $("quick-hint").textContent = agent
+    ? `${agent.name} works on a copy. Nothing reaches GitHub until you say so.`
+    : "";
+  showQuickSignin(agent);
+  if (agent) checkSignin(agent).then(() => showQuickSignin(quickAgent()));
+}
+
+function showQuickSignin(agent) {
+  show("quick-signin", signinMissing(agent));
+  if (signinMissing(agent)) {
+    $("quick-signin-text").textContent = `${agent.name} isn't signed in. Your task is kept here.`;
+    $("quick-signin-link").setAttribute("href", `#/agent/${agent.id}/login?from=home`);
+  }
+}
+
+async function fillQuickStart(repos) {
+  quickRepos = repos;
+  show("quick-form", repos.length > 0);
+  if (!repos.length) {
+    $("add-box").open = true;
+    return;
+  }
+  if (!$("quick-task").value) $("quick-task").value = recall("thinair.quick") || "";
+  try {
+    agents = null; // a sign-in may have happened since
+    await loadAgents();
+  } catch {
+    return; // starting still works from the project page, which reports the problem
+  }
+  const chosen = $("quick-repo").value || recall("thinair.repo");
+  $("quick-repo").replaceChildren(...repos.map((r) => el("option", { value: r.id, text: r.name })));
+  if (repos.some((r) => r.id === chosen)) $("quick-repo").value = chosen;
+  describeQuickStart();
+}
+
+async function quickStart(ev) {
+  ev.preventDefault();
+  showError("quick-error", "");
+  const agent = quickAgent();
+  const task = $("quick-task").value.trim();
+  if (!agent || !task) return;
+  $("quick-start").disabled = true;
+  if (signinMissing(agent)) {
+    await checkSignin(agent, true); // they may have just signed in elsewhere
+    if (signinMissing(agent)) {
+      showQuickSignin(agent);
+      $("quick-start").disabled = false;
+      return;
+    }
+  }
+  try {
+    const job = await api("/api/jobs", {
+      method: "POST",
+      body: JSON.stringify({ repo_id: $("quick-repo").value, kind: "agent", agent_id: agent.id, task }),
+    });
+    remember("thinair.repo", $("quick-repo").value);
+    $("quick-task").value = "";
+    remember("thinair.quick", "");
+    location.hash = `#/job/${job.id}`;
+  } catch (e) {
+    if (!(e instanceof AuthError)) showError("quick-error", e.message);
+  } finally {
+    $("quick-start").disabled = false;
+  }
 }
 
 async function addRepo(ev) {
@@ -292,7 +408,7 @@ function renderJobList(listId, emptyId, jobs, withRepo) {
       return el("li", {}, a, el("small", { class: "muted", text: sub }));
     }),
   );
-  show(emptyId, jobs.length === 0);
+  if (emptyId) show(emptyId, jobs.length === 0);
 }
 
 // Refresh only while something is in progress and the page is visible: idle costs nothing.
@@ -311,7 +427,10 @@ async function loadJobs() {
     if (!(e instanceof AuthError)) showError("repo-error", e.message);
     return;
   }
-  renderJobList("jobs", "jobs-empty", jobs, true);
+  // Finished ones are on the Activity tab; home shows what is still going.
+  const busy = jobs.filter((j) => !j.finished);
+  renderJobList("jobs", null, busy, true);
+  show("busy", busy.length > 0);
   refreshWhileBusy(jobs, "view-home", () => Promise.all([loadRepos(), loadJobs()]));
 }
 
@@ -323,10 +442,14 @@ document.addEventListener("DOMContentLoaded", () => {
   $("agent").addEventListener("change", updateChatOptions);
   $("opt-chat").addEventListener("change", updateChatOptions);
   $("reply-form").addEventListener("submit", sendReply);
+  $("follow-form").addEventListener("submit", sendFollowUp);
+  $("usage-range").addEventListener("click", pickUsageRange);
   $("stop-turn").addEventListener("click", () => simpleInput("stop"));
   $("end-chat").addEventListener("click", () => simpleInput("end"));
   $("repo-settings-form").addEventListener("submit", saveRepoSettings);
-  $("refresh").addEventListener("click", () => Promise.all([loadRepos(), loadJobs()]));
+  $("quick-form").addEventListener("submit", quickStart);
+  $("quick-repo").addEventListener("change", describeQuickStart);
+  $("quick-task").addEventListener("input", () => remember("thinair.quick", $("quick-task").value));
   $("mode-toggle").addEventListener("click", () => setMode(mode === "agent" ? "profile" : "agent"));
   $("task").addEventListener("input", () => {
     if (current.repo) remember(`thinair.draft.${current.repo.id}`, $("task").value);
@@ -390,7 +513,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("signin-cancel").addEventListener("click", () => cancelSignin());
   $("signin-again").addEventListener("click", startSignin);
   $("signin-continue").addEventListener("click", () => {
-    location.hash = location.hash.includes("from=setup") ? "#/setup/agent" : "#/agents";
+    const from = location.hash.includes("from=setup") ? "#/setup/agent" : location.hash.includes("from=home") ? "#/" : "#/agents";
+    location.hash = from;
   });
   $("signin-takeover").addEventListener("click", async () => {
     await cancelSignin(signin.takeover);

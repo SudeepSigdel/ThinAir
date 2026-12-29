@@ -75,3 +75,53 @@ def test_anything_unclear_falls_back_to_main(sh) -> None:
 def test_an_explicit_source_wins(sh) -> None:
     """THINAIR_RAW_URL (offline installs, tests) is never second-guessed."""
     assert sh("THINAIR_RAW_URL=file:///repo THINAIR_VERSION=0.2.0") == ""
+
+
+def _installer_function(name: str) -> str:
+    text = INSTALL.read_text(encoding="utf-8")
+    m = re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.S | re.M)
+    assert m, f"install.sh has no {name} function"
+    return m.group(0)
+
+
+def _sh(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", "run", "--rm", "-i", IMAGE, "sh", "-s"],
+        input=script.encode(),
+        capture_output=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize(
+    ("daemon_says", "shown"),
+    [
+        ("Bind for 127.0.0.1:8080 failed: port is already allocated", "THINAIR_PORT=8081"),
+        ("no space left on device", "Docker could not start Thinair"),
+    ],
+)
+def test_a_failed_start_is_explained(sh, daemon_says, shown) -> None:
+    r = _sh(f"""set -eu
+cd /tmp
+COMPOSE_FILE_NAME=docker-compose.yml
+say() {{ printf '%s\\n' "$*"; }}
+die() {{ printf 'Error: %s\\n' "$*" >&2; exit 1; }}
+env_value() {{ printf 8080; }}
+docker() {{ echo '{daemon_says}' >&2; return 1; }}
+{_installer_function("start_thinair")}
+start_thinair
+""")
+    assert r.returncode == 1
+    assert shown in r.stderr.decode()
+
+
+@pytest.mark.parametrize(("published", "recreated"), [("127.0.0.1:8080", False), (":0", True)])
+def test_a_port_that_was_not_published_is_not_called_success(sh, published, recreated) -> None:
+    r = _sh(f"""set -eu
+start_thinair() {{ echo "start $*"; }}
+docker() {{ echo '{published}'; }}
+{_installer_function("check_published")}
+check_published
+""")
+    assert r.returncode == 0, r.stderr.decode()
+    assert ("start --force-recreate" in r.stdout.decode()) is recreated

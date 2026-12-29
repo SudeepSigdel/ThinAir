@@ -212,3 +212,12 @@ def test_hsts_only_over_https_and_never_for_subdomains() -> None:
         assert h == "max-age=31536000"  # sslip.io subdomains belong to other people
     with TestClient(create_app({})) as c:
         assert "strict-transport-security" not in c.get("/healthz").headers
+
+
+def test_the_sample_is_labelled_and_cannot_call_anything() -> None:
+    page = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    sample = page[page.index('<section id="view-sample"') :]
+    sample = sample[: sample.index("</section>")]
+    assert "This is a sample" in sample and "nothing was sent anywhere" in sample
+    for tag in ("<form", "<button", "<input", "<textarea", "<img", "http"):
+        assert tag not in sample

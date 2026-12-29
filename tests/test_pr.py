@@ -417,3 +417,17 @@ def test_clean_helpers_cap_and_normalise() -> None:
     assert clean_title("x" * 999) == "x" * 256 and clean_title(" \n ") is None
     assert clean_body(None) is None and clean_body("") == ""
     assert clean_body("a\r\nb  \n") == "a\nb" and len(clean_body("y" * 99_999)) == 20_000
+
+
+def test_a_chosen_branch_name_reaches_the_pr_job(client, fakes) -> None:
+    job_id = agent_job(client)
+    draft = client.get(f"/api/jobs/{job_id}/pr/draft").json()
+    assert draft["branch"] == f"thinair/{job_id}"
+
+    bad = client.post(f"/api/jobs/{job_id}/pr", json={"branch": "no spaces"})
+    assert bad.status_code == 422 and bad.json()["detail"]["code"] == "bad_branch"
+
+    made = client.post(f"/api/jobs/{job_id}/pr", json={"branch": " feat/login "})
+    assert made.status_code == 201
+    with session_scope() as s:
+        assert s.get(Job, made.json()["id"]).pr_branch == "feat/login"

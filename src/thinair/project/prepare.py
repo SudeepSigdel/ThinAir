@@ -42,7 +42,21 @@ SANDBOX_UID = 10001
 # Clone runs in a small git-only image instead of a git-enabled Python/Node image, so building
 # our own images never needs apt (and the test sandboxes carry no git client).
 GIT_IMAGE = "thinair-sandbox-git:1"
-BUILDABLE_IMAGES = {**IMAGES, "git": GIT_IMAGE}
+# Agent runs use a fuller image (developer tools); see THINAIR_AGENT_TOOLS.
+WORKBENCH_IMAGES = {
+    "python-agent": "thinair-workbench-python:1",
+    "node-agent": "thinair-workbench-node:1",
+}
+BUILDABLE_IMAGES = {**IMAGES, "git": GIT_IMAGE, **WORKBENCH_IMAGES}
+# Enough history for the agent to use `git log` and `git blame`, without cloning everything.
+CLONE_DEPTH = 50
+
+
+def wanted_images() -> dict[str, str]:
+    """The images this server will use: the developer-tools ones only when agents get them."""
+    if get_settings().agent_tools == "full":
+        return BUILDABLE_IMAGES
+    return {k: v for k, v in BUILDABLE_IMAGES.items() if k not in WORKBENCH_IMAGES}
 
 
 class PrepareError(Exception):
@@ -58,6 +72,8 @@ class PrepareError(Exception):
 class GitSource:
     url: str
     ref: str | None = None
+    # Check out exactly this commit after cloning (a reply to an earlier task).
+    commit: str | None = None
 
     def __post_init__(self) -> None:
         # One spelling for storing and cloning: no trailing slash or `.git`. (Case is kept for
@@ -71,6 +87,8 @@ class GitSource:
                 "Only GitHub repositories are supported for now, "
                 "e.g. https://github.com/owner/repo",
             )
+        if self.commit is not None and not re.fullmatch(r"[0-9a-f]{40}", self.commit):
+            raise PrepareError("bad_commit", "Invalid commit id.")
         if self.ref is not None and not GIT_REF.match(self.ref):
             raise PrepareError("bad_ref", f"Invalid branch or tag name: {self.ref!r}")
 
@@ -210,6 +228,17 @@ async def _read_text(mgr, job_id, volume, rel: str) -> str | None:
     return "\n".join(lines) if code == 0 else None
 
 
+class StepLine(str):
+    """A log line that also starts a step of the job, for the progress list on the phone."""
+
+    step: str
+
+    def __new__(cls, step: str, line: str) -> "StepLine":
+        self = super().__new__(cls, line)
+        self.step = step
+        return self
+
+
 async def prepare_workspace(
     mgr: SandboxManager,
     source: GitSource | DirSource,
@@ -218,6 +247,7 @@ async def prepare_workspace(
     *,
     github_auth: "bool | GitHubAccess" = True,
     cache_scope: str | None = None,
+    before_install=None,  # noqa: ANN001
 ) -> PreparedProject:
     """Create the workspace volume and run clone/upload, detection and install.
 
@@ -225,6 +255,8 @@ async def prepare_workspace(
     without the setting). True means "may use the server's GitHub connection": the GitHub App
     if one covers the repository, else THINAIR_GITHUB_TOKEN. A `GitHubAccess` is accepted too.
     `cache_scope` (a user name) turns on the dependency cache for GitHub sources.
+    `before_install(volume)` runs after the project's configuration has been read, before the
+    install step.
     On any failure the volume is removed and a `PrepareError` is raised.
     """
     if isinstance(source, GitSource):
@@ -252,7 +284,8 @@ async def prepare_workspace(
         if config.workdir != ".":
             names = await _list_names(mgr, job_id, volume, config.workdir)
         resolved = resolve_project(names, config)
-        log(f"[thinair] detected {resolved.stack} project; install: {resolved.install}")
+        said = f"[thinair] detected {resolved.stack} project; install: {resolved.install}"
+        log(StepLine("install", said))
 
         await ensure_image(mgr, resolved.stack, log)
         cache = None
@@ -260,6 +293,8 @@ async def prepare_workspace(
             cache = cache_volume(source.url, cache_scope)
             labels = {CACHE_LABEL: "true", "thinair.cache.scope": cache_scope[:63]}
             await asyncio.to_thread(mgr.ensure_persistent_volume, cache, labels)
+        if before_install is not None:
+            await before_install(volume)
         await _install(mgr, job_id, volume, resolved, log, cache)
         return PreparedProject(volume=volume, resolved=resolved, commit_sha=commit)
     except ProjectConfigError as e:
@@ -292,12 +327,22 @@ async def _load_source(mgr, source, job_id, volume, log, github_auth=True) -> st
         how = " (with a one-hour key from Thinair's GitHub App, for this repository only)"
     else:
         how = " (with the GitHub token)"
-    log(f"[thinair] cloning {source.url}{how}")
+    log(StepLine("copy", f"[thinair] cloning {source.url}{how}"))
     try:
         await ensure_image(mgr, "git", log)
         tail: list[str] = []
         spec = clone_spec(job_id, volume, source, token)
         res = await mgr.run(spec, lambda ln: (tail.append(ln), log(ln)))
+        if res.exit_code == 0 and source.commit:
+            # The branch may have moved since: go back to the commit the earlier task used.
+            for args in (
+                ["fetch", "-q", "--depth", str(CLONE_DEPTH), "--no-tags", "origin", source.commit],
+                ["checkout", "-q", "--detach", source.commit],
+            ):
+                step = _git_spec(job_id, volume, args, token)
+                res = await mgr.run(step, lambda ln: (tail.append(ln), log(ln)))
+                if res.exit_code != 0:
+                    break
     finally:
         if cred is not None:  # the key's work is done: invalidate it now, don't wait an hour
             await asyncio.shield(cred.arevoke())
@@ -340,14 +385,19 @@ def _clone_hint(cred, allowed: bool, access: GitHubAccess) -> str:  # noqa: ANN0
 
 
 def clone_spec(job_id: str, volume: str, source: GitSource, token: str | None) -> SandboxSpec:
-    """The clone sandbox. With a token, git reads it from env (never argv or .git/config) and
-    it is masked in the output."""
-    # The image's entrypoint is `git`, so the command holds only git's arguments.
-    clone = ["-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never"]
-    clone += ["clone", "--depth", "1", "--single-branch"]
+    """The clone sandbox."""
+    clone = ["clone", "--depth", str(CLONE_DEPTH), "--single-branch"]
     if source.ref:
         clone += ["--branch", source.ref]
     clone += ["--", source.url, "."]
+    return _git_spec(job_id, volume, clone, token)
+
+
+def _git_spec(job_id: str, volume: str, args: list[str], token: str | None) -> SandboxSpec:
+    """A networked git sandbox. With a token, git reads it from env (never argv or .git/config)
+    and it is masked in the output."""
+    # The image's entrypoint is `git`, so the command holds only git's arguments.
+    command = ["-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never", *args]
     env = {"HOME": "/tmp", "GIT_TERMINAL_PROMPT": "0"}  # noqa: S108
     redact: list[str] = []
     if token:
@@ -357,7 +407,7 @@ def clone_spec(job_id: str, volume: str, source: GitSource, token: str | None) -
         job_id,
         volume,
         GIT_IMAGE,
-        clone,
+        command,
         network=True,
         cpus=1,
         memory_bytes=512 * 1024**2,

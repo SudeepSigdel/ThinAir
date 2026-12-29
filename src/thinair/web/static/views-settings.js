@@ -9,6 +9,7 @@ const TAB_ROUTES = {
   "#/activity": "activity",
   "#/settings": "settings",
   "#/settings/devices": "settings",
+  "#/settings/usage": "settings",
   "#/settings/people": "settings",
   "#/settings/health": "settings",
 };
@@ -144,6 +145,7 @@ async function showSettings() {
   });
   items.push(notif);
   if (isAdmin) items.push(settingsRow("#/settings/health", "Setup health", null, ""));
+  items.push(settingsRow("#/settings/usage", "Usage", null, ""));
   items.push(settingsRow("#/settings/devices", "Devices", null, `${devices.length}`));
   if (isAdmin) items.push(settingsRow("#/settings/people", "People", null, `${users.length}`));
   rows.replaceChildren(...items);
@@ -217,6 +219,7 @@ async function addPhone() {
     const r = await api("/api/devices/pair", { method: "POST", body: JSON.stringify({}) });
     drawQr($("pair-qr"), r.qr);
     $("pair-url").textContent = r.url;
+    show("pair-url-insecure", plainHttp(r.url));
     $("pair-short").textContent = r.short;
     show("pair-box");
   } catch (e) {
@@ -284,4 +287,57 @@ async function addPerson(ev) {
   } catch (e) {
     if (!(e instanceof AuthError)) showError("people-error", e.message);
   }
+}
+
+// ---- usage ------------------------------------------------------------------------------------
+let usageDays = 30;
+
+function usageRows(title, groups) {
+  if (!groups.length) return [];
+  return [
+    el("p", { class: "caption section-label", text: title }),
+    el("ul", { class: "rows" }, ...groups.map((g) => {
+      const tokens = g.input_tokens + g.output_tokens;
+      const facts = [`${g.runs} run${g.runs === 1 ? "" : "s"}`];
+      if (tokens) facts.push(`${fmtCount(tokens)} tokens`);
+      return el("li", {}, el("span", { class: "row-static" },
+        el("span", {}, el("strong", { text: g.name }), el("small", { class: "muted", text: ` ${facts.join(", ")}` })),
+        el("span", { class: "val", text: `$${g.cost_usd.toFixed(2)}` })));
+    })),
+  ];
+}
+
+async function showUsage() {
+  hideAll();
+  show("view-usage");
+  showError("usage-error", "");
+  for (const b of $("usage-range").children) b.setAttribute("aria-pressed", String(Number(b.dataset.days) === usageDays));
+  let u;
+  try {
+    u = await api(`/api/usage?days=${usageDays}`);
+  } catch (e) {
+    if (!(e instanceof AuthError)) showError("usage-error", e.message);
+    return;
+  }
+  const t = u.total;
+  if (!t.runs) {
+    $("usage-body").replaceChildren(el("p", { class: "muted", text: "No agent runs in this period." }));
+    return;
+  }
+  $("usage-body").replaceChildren(
+    el("div", { class: "cards" },
+      card("Estimated cost", `$${t.cost_usd.toFixed(2)}`),
+      card("Runs", String(t.runs), `${fmtDuration(t.seconds) || "under a second"} of work`),
+      card("Tokens out", fmtCount(t.output_tokens), `${fmtCount(t.input_tokens)} in, ${fmtCount(t.cache_read_tokens)} cached`),
+    ),
+    ...usageRows("By model", u.models),
+    ...usageRows("By project", u.projects),
+  );
+}
+
+function pickUsageRange(ev) {
+  const days = Number(ev.target.dataset.days);
+  if (!days) return;
+  usageDays = days;
+  showUsage();
 }

@@ -180,3 +180,42 @@ async def test_push_with_a_rejected_token_explains_the_permission(mgr, volumes) 
         await pr.push_branch(mgr, JOB, fresh, "thinair/test", token, logs.append)
     assert e.value.code == "push_failed" and "Contents: Read and write" in e.value.message
     assert not [ln for ln in [e.value.message, *logs] if token in ln]
+
+
+async def test_a_chosen_branch_never_overwrites_someone_elses_work(
+    mgr, volumes, monkeypatch
+) -> None:
+    """A bare repository inside the volume stands in for GitHub."""
+    monkeypatch.setattr(pr, "_SAFE", _file_safe(pr._SAFE))
+    vol = workspace_volume(JOB + "e")
+    volumes.append(vol)
+    mgr.create_volume(vol, JOB)
+    await git(mgr, vol, "init", "-q", "--bare", "/workspace/remote.git")
+    await git(mgr, vol, "init", "-q")
+    await git(mgr, vol, "remote", "add", "origin", "/workspace/remote.git")
+
+    async def commit(message: str) -> str:
+        await git(mgr, vol, "commit", "-q", "--allow-empty", "-m", message)
+        return (await git(mgr, vol, "rev-parse", "HEAD"))[-1]
+
+    async def push(expect: str) -> None:
+        await pr.push_branch(mgr, JOB, vol, "feat/mine", "t" * 30, lambda _: None, expect=expect)
+
+    first = await commit("one")
+    await push("")  # a new branch
+    await commit("two")
+    with pytest.raises(pr.PRError) as e:
+        await push("")  # it exists now, and Thinair is not saying it put it there
+    assert e.value.code == "branch_exists"
+    await push(first)  # an update of what Thinair pushed last
+    await commit("three")
+    with pytest.raises(pr.PRError) as e:
+        await push(first)  # the branch moved since
+    assert e.value.code == "branch_exists"
+    await git(mgr, vol, "-C", "/workspace/remote.git", "branch", "-D", "feat/mine")
+    await push(first)  # merged and deleted meanwhile: created again
+
+
+def _file_safe(args: list[str]) -> list[str]:
+    i = args.index("protocol.file.allow=never")
+    return [*args[: i - 1], *args[i + 1 :]]
