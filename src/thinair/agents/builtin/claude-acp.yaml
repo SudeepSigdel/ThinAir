@@ -2,9 +2,9 @@
 # (@agentclientprotocol/claude-agent-acp, formerly @zed-industries/claude-agent-acp). Shares the
 # `claude` login: log in once with `thinair auth claude`. Verified 2026-11-06, see docs/agents.md.
 id: claude-acp
-name: Claude Code (ACP)
-version: "0.95.0"
-install: npm install -g @anthropic-ai/claude-code@2.1.311 @agentclientprotocol/claude-agent-acp@0.95.0
+name: Claude Code (chat)
+version: "0.120.1"
+install: npm install -g @anthropic-ai/claude-code@2.1.358 @agentclientprotocol/claude-agent-acp@0.120.1
 needs_node: true
 protocol: acp
 command: [claude-agent-acp]
@@ -13,6 +13,7 @@ env:
   DISABLE_AUTOUPDATER: "1"
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
   ENABLE_CLAUDEAI_MCP_SERVERS: "false"      # see claude.yaml: no claude.ai connectors in a sandbox
+commit_note: true
 auth:
   config_dir: /thinair-auth
   shares_login_with: claude

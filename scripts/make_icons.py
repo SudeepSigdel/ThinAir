@@ -1,8 +1,8 @@
-"""Draw Thinair's icon (three hairlines of decreasing length, the top one teal, on the dark ground)
-as icon.svg and the PNG sizes the PWA needs. Standard library only: `python scripts/make_icons.py`.
+"""Draw Thinair's icon as icon.svg and the PNG sizes the PWA needs: two peaks in one pale line on
+moss green. Standard library only: `python scripts/make_icons.py`.
 
-The shapes are rounded rectangles and capsules rendered with signed distances and 3x3
-supersampling, then written as RGBA PNGs with zlib. Colours follow the design tokens."""
+The line is capsules (thick round-ended segments) on a 512 grid, rendered with signed distances and
+3x3 supersampling, then written as RGBA PNGs with zlib. Colours follow the design tokens."""
 
 import struct
 import sys
@@ -10,27 +10,22 @@ import zlib
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent.parent / "src" / "thinair" / "web" / "static"
-BG = (0x0A, 0x11, 0x1C)
-TEAL = (0x2D, 0xD4, 0xBF)
-MID = (0x8E, 0x9A, 0xAB)
-LOW = (0x5F, 0x6B, 0x7A)
-# On a 512 grid: (x1, x2, y, colour). Lengths decrease downward, like air thinning with altitude.
-LINES = [(110, 402, 170, TEAL), (110, 322, 256, MID), (110, 242, 342, LOW)]
-STROKE = 28
-RADIUS = 96
+MOSS = (0x2E, 0x5E, 0x45)
+PAPER = (0xF4, 0xF3, 0xEA)
+RADIUS = 112
+WIDTH = 34
+POINTS = [(92, 356), (212, 168), (276, 268), (322, 208), (420, 356)]  # the ridge, left to right
 
+_HEX = {
+    name: "#{:02x}{:02x}{:02x}".format(*c) for name, c in {"moss": MOSS, "paper": PAPER}.items()
+}
+_PATH = " L".join(f"{x} {y}" for x, y in POINTS)
 SVG = (
-    f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="{RADIUS}" fill="#{BG[0]:02x}{BG[1]:02x}{BG[2]:02x}"/>
-  <g stroke-width="{STROKE}" stroke-linecap="round" fill="none">
-"""
-    + "".join(
-        f'    <line x1="{a}" y1="{y}" x2="{b}" y2="{y}" stroke="#{c[0]:02x}{c[1]:02x}{c[2]:02x}"/>\n'  # noqa: E501
-        for a, b, y, c in LINES
-    )
-    + """  </g>
-</svg>
-"""
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">\n'
+    f'  <rect width="512" height="512" rx="{RADIUS}" fill="{_HEX["moss"]}"/>\n'
+    f'  <path d="M{_PATH}" fill="none" stroke="{_HEX["paper"]}" stroke-width="{WIDTH}"'
+    ' stroke-linecap="round" stroke-linejoin="round"/>\n'
+    "</svg>\n"
 )
 
 
@@ -40,9 +35,15 @@ def inside_round_rect(x: float, y: float, size: float, r: float) -> bool:
     return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
 
 
-def on_capsule(x: float, y: float, a: float, b: float, cy: float, half: float) -> bool:
-    cx = min(max(x, a), b)
-    return (x - cx) ** 2 + (y - cy) ** 2 <= half * half
+def on_capsule(x: float, y: float, a: tuple, b: tuple) -> bool:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = min(max(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy), 0.0), 1.0)
+    return (x - a[0] - t * dx) ** 2 + (y - a[1] - t * dy) ** 2 <= (WIDTH / 2) ** 2
+
+
+def colour_at(x: float, y: float) -> tuple:
+    ridge = zip(POINTS, POINTS[1:], strict=False)
+    return PAPER if any(on_capsule(x, y, a, b) for a, b in ridge) else MOSS
 
 
 def render(px: int, ss: int = 3) -> bytes:
@@ -60,11 +61,7 @@ def render(px: int, ss: int = 3) -> bytes:
                     if not inside_round_rect(x, y, 512, RADIUS):
                         continue
                     cover += 1
-                    colour = BG
-                    for a, b, ly, c in LINES:
-                        if on_capsule(x, y, a + STROKE / 2, b - STROKE / 2, ly, STROKE / 2):
-                            colour = c
-                            break
+                    colour = colour_at(x, y)
                     for k in range(3):
                         acc[k] += colour[k]
             n = ss * ss

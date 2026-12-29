@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import JSON, Column, Index, LargeBinary
+from sqlalchemy import JSON, Column, Index, LargeBinary, false
 from sqlmodel import Field, SQLModel
 
 
@@ -23,6 +23,7 @@ class JobKind(StrEnum):
     AGENT = "agent"
     PROFILE = "profile"
     PR = "pr"  # open a pull request from a finished agent job's patch
+    CHECK = "check"  # test a finished agent job's patch in a clean copy of the project
 
 
 class JobStatus(StrEnum):
@@ -166,6 +167,9 @@ class Job(SQLModel, table=True):
     agent_id: str | None = None
     task: str | None = None
     ref: str | None = None
+    # Agent jobs: the person's choice; None = the CLI's default.
+    model: str | None = None
+    effort: str | None = None
     commit_sha: str | None = None
     # Agent conversations (ACP agents): keep the session open for more messages from the phone,
     # and (ask_permissions) forward the agent's permission requests instead of allowing them.
@@ -176,6 +180,9 @@ class Job(SQLModel, table=True):
     # For `pr` jobs: what the person typed on the phone. None = Thinair's generated text
     # (a blank body is a real choice: an empty description).
     pr_title: str | None = None
+    # check jobs: install the change's own dependencies (runs code the agent chose)
+    new_dependencies: bool = Field(default=False, sa_column_kwargs={"server_default": false()})
+    pr_branch: str | None = None  # chosen by the person; None = the default
     pr_body: str | None = None
     # Who the job belongs to (and acts as: agent login, GitHub token policy). None = the owner.
     user_id: str | None = Field(default=None, foreign_key="user.id", index=True)

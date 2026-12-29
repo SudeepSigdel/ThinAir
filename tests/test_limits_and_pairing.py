@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +24,7 @@ from thinair.users import create_user, disable_user, job_limit
 
 OWNER = "o" * 40
 URL = "https://github.com/octo/demo"
+WEB = Path(__file__).resolve().parent.parent / "src/thinair/web/static"
 
 
 async def forever(ctx, _mgr) -> ExecResult:
@@ -219,3 +221,66 @@ def test_a_code_redeemed_by_two_requests_at_once_signs_in_only_one() -> None:
     finally:
         pairing._find = real_find
     assert sum(1 for t in tokens if t) == 1
+
+
+# ---- the sign-in link ----------------------------------------------------------------------------
+def _code() -> str:
+    with session_scope() as s:
+        return create_pairing_code(s)
+
+
+def test_a_used_code_stays_used_after_a_restart(app) -> None:
+    code = _code()
+    assert TestClient(app.app).post("/api/pair", json={"code": code}).status_code == 204
+    get_engine.cache_clear()  # what a restarted server sees: only the database
+    with session_scope() as s:
+        assert redeem(s, code) is None
+
+
+def test_opening_the_link_neither_signs_in_nor_uses_the_code(app) -> None:
+    """A preview bot can only GET, and never sees the `#...` part; the page waits for a click."""
+    code = _code()
+    visitor = TestClient(app.app)
+    for path in (f"/#pair={code}", f"/?code={code}", "/api/pair", f"/api/pair?code={code}"):
+        assert "set-cookie" not in visitor.get(path).headers
+    assert visitor.post("/api/pair", json={"code": code}).status_code == 204
+    js = (WEB / "views-account.js").read_text(encoding="utf-8")
+    body = js.split("async function pairFromLink() {")[1].split("\n}\n")[0]
+    assert (
+        body.index("history.replaceState") < body.index("addEventListener") < body.index("fetch(")
+    )
+
+
+def test_the_code_reaches_no_log_and_no_referrer(app, caplog) -> None:
+    code = _code()
+    caplog.set_level("DEBUG")
+    visitor = TestClient(app.app)
+    assert visitor.get("/").headers["referrer-policy"] == "no-referrer"
+    assert visitor.post("/api/pair", json={"code": code}).status_code == 204
+    assert visitor.post("/api/pair", json={"code": code}).status_code == 401
+    assert code not in caplog.text
+
+
+def test_only_someone_signed_in_can_make_a_code_and_tokens_still_work(app) -> None:
+    stranger = TestClient(app.app)
+    assert stranger.post("/api/devices/pair", json={}).status_code == 401
+    with session_scope() as s:
+        assert s.exec(select(PairingCode)).all() == []
+    assert stranger.post("/api/login", json={"token": OWNER}).status_code in (200, 204)
+    assert stranger.get("/api/me").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("url", "warned"),
+    [
+        ("http://203.0.113.9:8080", True),
+        ("http://192.168.1.20:8080", True),
+        ("http://localhost:8080", False),
+        ("http://127.0.0.1:8080", False),
+        ("https://box.example.ts.net", False),
+    ],
+)
+def test_a_link_over_plain_http_is_warned_about(url, warned) -> None:
+    res = CliRunner().invoke(cli, ["qr", "--url", url])
+    assert res.exit_code == 0, res.output
+    assert ("not encrypted" in res.output) is warned

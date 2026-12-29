@@ -30,7 +30,7 @@ def test_builtin_claude_config_matches_the_verified_flags() -> None:
     assert c.auth.check_command == ["claude", "auth", "status"]
     assert "CLAUDE_CODE_OAUTH_TOKEN" in c.auth.env_passthrough
     assert c.auth_volume == "thinair-auth-claude"
-    assert "@2.1.311" in c.install  # pinned, never "latest"
+    assert f"@{c.version}" in c.install  # pinned, never "latest"
 
 
 def test_task_is_always_one_argument_and_never_a_flag() -> None:
@@ -234,3 +234,8 @@ def test_claude_agents_do_not_load_the_accounts_claude_ai_connectors() -> None:
         assert cfg.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false", name
         # The allowlist itself stays narrow: the connector host must never be added to it.
         assert "mcp-proxy.anthropic.com" not in (cfg.egress or []), name
+
+
+def test_thinking_token_estimates_are_not_logged() -> None:
+    event = {"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50}
+    assert parse_line(json.dumps(event)) == []

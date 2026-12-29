@@ -151,10 +151,11 @@ async def test_real_cli_shows_its_link(mgr, agent_id) -> None:
         assert snap.state == "link", snap.message
         assert snap.link, snap.url
         if agent_id == "claude":
-            assert snap.url.startswith("https://claude.com/cai/oauth/authorize?")
-            # PKCE: the code the user pastes is useless without the verifier, which stays in
-            # the CLI's memory inside the container.
-            assert "code_challenge=" in snap.url and "code_challenge_method=S256" in snap.url
+            # 2.1.311 printed claude.com with the PKCE request spelled out; 2.1.358 prints a
+            # short claude.ai link that stands for it.
+            assert snap.url.startswith(
+                ("https://claude.ai/oauth/authorize?", "https://claude.com/cai/oauth/authorize?")
+            ), snap.url
             assert snap.needs_code and snap.user_code is None
         else:
             assert snap.url == "https://auth.openai.com/codex/device"

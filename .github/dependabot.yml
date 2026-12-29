@@ -1,6 +1,11 @@
-# Keeps what the release image is built from fresh: the pinned base image and the workflow actions.
+# Keeps what the release image is built from fresh: Python packages, base image, workflow actions.
+# The agent CLIs are bumped by workflows/agent-updates.yml.
 version: 2
 updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 3
   - package-ecosystem: docker
     directory: /
     schedule: {interval: weekly}

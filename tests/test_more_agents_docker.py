@@ -14,6 +14,7 @@ from thinair.project.prepare import DirSource, prepare_workspace
 from thinair.sandbox.manager import SandboxManager
 
 FIXTURES = Path(__file__).parent / "fixtures"
+PINNED = load_agents()[0]
 pytestmark = pytest.mark.docker
 
 
@@ -65,7 +66,7 @@ async def test_real_codex_logged_out_and_flags_accepted(mgr, workspace) -> None:
     with pytest.raises(AgentAuthError) as e:
         await adapter.prepare(lambda _: None)  # `codex login status` exits 1
     assert "thinair auth codex" in e.value.message
-    await common_checks(mgr, adapter, ["codex", "--version"], "0.166.0")
+    await common_checks(mgr, adapter, ["codex", "--version"], PINNED["codex"].version)
 
     # node:22-slim has no CA bundle of its own; the agent image must bring one.
     res, out = await mgr.run_capture(
@@ -75,7 +76,9 @@ async def test_real_codex_logged_out_and_flags_accepted(mgr, workspace) -> None:
 
     # Our exact command line is accepted: Codex starts a thread and prints JSONL (then fails to
     # reach the network, which is off here: no request leaves the machine).
-    res, out = await mgr.run_capture(adapter._spec(cfg.argv("say hi"), network=False, timeout_s=45))
+    # Since 0.180.0 it wants a key before it starts a thread, so give it a fake one.
+    argv = ["env", "CODEX_API_KEY=sk-fake", *cfg.argv("say hi")]
+    res, out = await mgr.run_capture(adapter._spec(argv, network=False, timeout_s=60))
     events = [json.loads(ln) for ln in out if ln.startswith("{")]
     assert events and events[0]["type"] == "thread.started", out[:10]
     assert not [ln for ln in out if "unexpected argument" in ln or "Usage:" in ln], out[:10]
@@ -86,7 +89,7 @@ async def test_real_gemini_logged_out_maps_to_the_login_hint(mgr, workspace) -> 
     cfg, job, prepared = workspace
     adapter = CLIAdapter(cfg, mgr, job, prepared, host_env={})
     await adapter.prepare(lambda _: None)  # no check command: the run itself reveals it
-    await common_checks(mgr, adapter, ["gemini", "--version"], "0.67.0")
+    await common_checks(mgr, adapter, ["gemini", "--version"], PINNED["gemini"].version)
     res, out = await mgr.run_capture(adapter._spec(["node", "--version"]))
     assert out[0].startswith("v22"), out  # Node copied into the Python image
 
@@ -105,7 +108,9 @@ async def test_real_gemini_acp_logged_out_maps_to_the_login_hint(mgr, workspace)
     adapter = CLIAdapter(cfg, mgr, job, prepared, host_env={})
     await adapter.prepare(lambda _: None)
     events = [ev async for ev in adapter.run("say hi")]
-    assert any("ACP session started (gemini-cli 0.67.0)" in e.text for e in events)
+    assert any(
+        f"ACP session started (gemini-cli {PINNED['gemini'].version})" in e.text for e in events
+    )
     r = adapter.result()
     assert r.error_code == "agent_not_authenticated", (r.error_code, r.logs_tail)
     assert "thinair auth gemini" in r.error_message
@@ -123,7 +128,7 @@ async def test_real_claude_acp_fake_key_through_the_allowlist(mgr, workspace) ->
     events = [ev async for ev in adapter.run("say hi")]
     text = " ".join(e.text for e in events)
     assert "outbound traffic limited to: api.anthropic.com" in text
-    assert "@agentclientprotocol/claude-agent-acp 0.95.0" in text
+    assert f"@agentclientprotocol/claude-agent-acp {PINNED['claude-acp'].version}" in text
     assert "not on the allowlist" not in text, text
     r = adapter.result()
     assert r.error_code == "agent_not_authenticated", (r.error_code, r.logs_tail)

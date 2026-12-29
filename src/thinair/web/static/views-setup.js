@@ -100,7 +100,7 @@ function renderGithub(st) {
       ? "You're using a token from .env. That works. Connect the app for short-lived keys."
       : "";
     if (!st.public_url_set) {
-      state.textContent = "Set THINAIR_PUBLIC_URL first: GitHub sends your phone back to that address.";
+      state.textContent = "This server has no web address yet, so GitHub can't send you back to it. Run the installer again to set one up. Public repositories work without this.";
       state.className = "warn";
       $("github-connect").disabled = true;
     } else {
@@ -487,8 +487,11 @@ async function showFirstTask() {
     return;
   }
   const repo = repos[0]; // most recently used first
-  const pref = st.preferred_agent && st.preferred_agent !== "other" ? agentList.find((x) => x.id === st.preferred_agent) : null;
-  const signedIn = st.steps.find((x) => x.id === "agent").done;
+  // Nobody chose one: use the first, so this step always has something to do.
+  const chosen = agentList.find((x) => x.id === st.preferred_agent);
+  const pref = chosen || agentList[0] || null;
+  await checkSignin(pref);
+  const signedIn = chosen ? st.steps.find((x) => x.id === "agent").done && !signinMissing(pref) : !signinMissing(pref);
   $("first-on").textContent = `on ${repo.name}`;
   if (!$("first-task").value) $("first-task").value = STARTER_README;
   firstTask.repo = repo;
@@ -692,12 +695,16 @@ function urlBase64ToUint8Array(text) {
 async function offerNotifications(opts = {}) {
   show("push-banner", false);
   if (storeGet("thinair.push.dismissed") && !opts.force) return;
+  // On a job page it sits under the progress, not above the task's title.
+  if (!$("view-job").hidden) $("steps-box").after($("push-banner"));
+  else $("setup-bar").before($("push-banner"));
   let st;
   try {
     st = await api("/api/push");
   } catch {
     return;
   }
+  if (!opts.force && !$("view-job").hidden && current.job && current.job.finished) return; // too late to ask
   pushState.enabled = st.enabled;
   pushState.subscribed = st.subscribed;
   pushState.key = st.public_key;

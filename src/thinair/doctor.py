@@ -264,9 +264,9 @@ def _docker(mgr) -> list[Check]:  # noqa: ANN001
 
 
 def _images(mgr) -> list[Check]:  # noqa: ANN001
-    from thinair.project.prepare import BUILDABLE_IMAGES
+    from thinair.project.prepare import wanted_images
 
-    missing = [s for s, tag in BUILDABLE_IMAGES.items() if not mgr.image_exists(tag)]
+    missing = [s for s, tag in wanted_images().items() if not mgr.image_exists(tag)]
     if not missing:
         return [Check("ok", "Sandbox images", "python, node and git images are ready")]
     return [

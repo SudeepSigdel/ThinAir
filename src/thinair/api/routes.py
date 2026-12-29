@@ -21,6 +21,7 @@ from sqlmodel import Session, case, delete, func, select
 
 from thinair import setup_state
 from thinair.agents.config import load_agents
+from thinair.agents.notices import DATA_NOTICES, choice_name
 from thinair.api.auth import require_admin, require_auth, still_signed_in
 from thinair.auth import create_token
 from thinair.db.models import (
@@ -37,7 +38,7 @@ from thinair.db.models import (
 from thinair.db.session import session_scope
 from thinair.jobs.events import TERMINAL_STATUSES
 from thinair.jobs.executors import agents_dir
-from thinair.jobs.pr import PRError, clean_body, clean_title, pr_body, pr_title
+from thinair.jobs.pr import PRError, clean_body, clean_title, pr_text, suggested_branch
 from thinair.jobs.service import JobService
 from thinair.project.prepare import GitSource, PrepareError, find_repo
 from thinair.users import (
@@ -101,6 +102,8 @@ class JobOut(BaseModel):
     agent_id: str | None = None
     task: str | None = None
     ref: str | None = None
+    model: str | None = None
+    effort: str | None = None
     commit_sha: str | None = None
     parent_job_id: str | None = None
     interactive: bool = False
@@ -141,12 +144,21 @@ class JobIn(BaseModel):
     # it runs (POST /jobs/{id}/input).
     interactive: bool = False
     ask_permissions: bool = False
+    # Agent jobs: one of the agent's `models` / `efforts` (GET /agents); None = its default.
+    model: str | None = Field(None, max_length=80)
+    effort: str | None = Field(None, max_length=40)
 
     @model_validator(mode="after")
     def _one_repo(self) -> "JobIn":
         if bool(self.repo_url) == bool(self.repo_id):
             raise ValueError("provide exactly one of repo_url or repo_id")
         return self
+
+
+class ReplyIn(BaseModel):
+    task: str = Field(min_length=1, max_length=10_000)
+    model: str | None = Field(None, max_length=80)
+    effort: str | None = Field(None, max_length=40)
 
 
 # ---- helpers -------------------------------------------------------------------------------
@@ -162,6 +174,9 @@ def _submit(svc: JobService, who: Principal, url: str, **kw: Any) -> JobOut:
     try:
         job = svc.submit(url, **kw)
     except PrepareError as e:
+        if e.code == "consent_needed":
+            detail = {"code": e.code, "message": e.message, "agent": kw.get("agent_id")}
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=detail) from e
         raise _err(429 if e.code == "too_many_jobs" else 422, e.code, e.message) from e
     with session_scope() as s:
         return JobOut.of(*_job_and_repo(s, job.id, who))
@@ -301,12 +316,17 @@ def create_job(
             raise _err(422, "unknown_agent", "Pick one of the configured agents.")
         if not (body.task or "").strip():
             raise _err(422, "missing_task", "Describe the task for the agent.")
+        cfg = agents[agent_id]
+        if body.model is not None and body.model not in cfg.models:
+            raise _err(422, "unknown_model", f"{cfg.name} doesn't offer that model.")
+        if body.effort is not None and body.effort not in cfg.efforts:
+            raise _err(422, "unknown_effort", f"{cfg.name} doesn't offer that effort level.")
         if body.interactive and agents[agent_id].protocol != "acp":
             raise _err(
                 422,
                 "not_conversational",
-                f"{agents[agent_id].name} runs one task at a time. Pick an ACP agent (for "
-                "example Claude Code (ACP)) to reply and approve while it works.",
+                f"{agents[agent_id].name} runs one task at a time. Pick a chat agent (for "
+                "example Claude Code (chat)) to reply and approve while it works.",
             )
     elif body.interactive:
         raise _err(422, "not_conversational", "Only agent tasks can be conversations.")
@@ -319,6 +339,8 @@ def create_job(
         ref=ref,
         task=body.task,
         agent_id=agent_id,
+        model=body.model if body.kind == JobKind.AGENT else None,
+        effort=body.effort if body.kind == JobKind.AGENT else None,
         user_id=who.user_id,
         interactive=body.interactive,
         ask_permissions=body.ask_permissions,
@@ -364,13 +386,18 @@ def delete_job(job_id: str, who: Principal = Depends(require_auth)) -> Response:
     jobs, admins any."""
     with session_scope() as s:
         job, _ = _job_and_repo(s, job_id, who)
-        children = list(s.exec(select(Job).where(Job.parent_job_id == job_id)))
+        related = list(s.exec(select(Job).where(Job.parent_job_id == job_id)))
+        children = [j for j in related if j.kind in (JobKind.PR, JobKind.CHECK)]
+        replies = [j for j in related if j not in children]
         doomed = [job, *children]
         if any(j.status not in TERMINAL_STATUSES for j in doomed):
             raise _err(409, "still_running", "Wait for it to finish, or cancel it, first.")
         ids = [j.id for j in doomed]
         for model in (JobEvent, ProfileRun, ProfileReport, JobResult):
             s.exec(delete(model).where(model.job_id.in_(ids)))  # type: ignore[attr-defined,call-overload]
+        for reply in replies:  # they stay, attached to the task before this one
+            reply.parent_job_id = job.parent_job_id
+            s.add(reply)
         for child in children:  # pull-request jobs point at their parent: first
             s.delete(child)
         s.flush()
@@ -401,7 +428,17 @@ def retry_job(
     if job.status not in TERMINAL_STATUSES:
         raise _err(status.HTTP_409_CONFLICT, "still_running", "Wait for the job to finish first.")
     if job.kind == JobKind.PR:
-        return _submit_pr(svc, who, job.parent_job_id or "", title=job.pr_title, body=job.pr_body)
+        return _submit_pr(
+            svc,
+            who,
+            job.parent_job_id or "",
+            title=job.pr_title,
+            body=job.pr_body,
+            branch=job.pr_branch,
+        )
+    if job.kind == JobKind.CHECK:
+        return _submit_check(svc, job.parent_job_id or "", job.new_dependencies)
+    reply = job.kind == JobKind.AGENT and job.parent_job_id is not None
     return _submit(
         svc,
         who,
@@ -410,10 +447,41 @@ def retry_job(
         ref=job.ref,
         task=job.task,
         agent_id=job.agent_id,
+        model=job.model,
+        effort=job.effort,
+        parent_job_id=job.parent_job_id if reply else None,
+        commit_sha=job.commit_sha if reply else None,
         user_id=job.user_id,
         interactive=job.interactive,
         ask_permissions=job.ask_permissions,
     )
+
+
+class CheckIn(BaseModel):
+    new_dependencies: bool = False  # install the change's own dependencies: runs what it chose
+
+
+def _submit_check(svc: JobService, job_id: str, new_dependencies: bool) -> JobOut:
+    try:
+        job = svc.submit_check(job_id, new_dependencies)
+    except PrepareError as e:
+        codes = {"too_many_jobs": 429, "unsupported_job": 422}
+        raise _err(codes.get(e.code, 409), e.code, e.message) from None
+    with session_scope() as s:
+        return JobOut.of(job, s.get(Repo, job.repo_id))
+
+
+@router.post("/jobs/{job_id}/check", response_model=JobOut, status_code=201, tags=["agents"])
+def check_job(
+    job_id: str,
+    body: CheckIn,
+    svc: JobService = Depends(jobs_service),
+    who: Principal = Depends(require_auth),
+) -> JobOut:
+    """Test a finished agent task's change in a clean copy of the project."""
+    with session_scope() as s:
+        _job_and_repo(s, job_id, who)
+    return _submit_check(svc, job_id, body.new_dependencies)
 
 
 class InputIn(BaseModel):
@@ -421,6 +489,57 @@ class InputIn(BaseModel):
     text: str | None = Field(None, max_length=10_000)
     request: int | None = Field(None, ge=1)  # permission: the request number shown with it
     option: str | None = Field(None, max_length=200)  # permission: chosen option id; null = deny
+
+
+@router.post("/jobs/{job_id}/reply", response_model=JobOut, status_code=201, tags=["agents"])
+def reply_to_job(
+    job_id: str,
+    body: ReplyIn,
+    svc: JobService = Depends(jobs_service),
+    who: Principal = Depends(require_auth),
+) -> JobOut:
+    """Continue a finished agent task: the same commit with its change applied, and the agent's
+    earlier conversation where the CLI can resume it. The new task's diff is the whole change so
+    far. Only the task's owner: it runs with their login."""
+    with session_scope() as s:
+        job, repo = _job_and_repo(s, job_id, who)
+        result = s.get(JobResult, job_id)
+        stat = (result.diff_stat or {}) if result else {}
+        lost = result is not None and not result.patch and bool(stat.get("files"))
+    if job.user_id != who.user_id:
+        raise _err(403, "not_your_job", "Only the person who started this task can reply to it.")
+    if job.kind != JobKind.AGENT:
+        raise _err(409, "not_agent_job", "Only agent tasks take replies.")
+    if job.status not in TERMINAL_STATUSES:
+        raise _err(409, "still_running", "Wait for it to finish first.")
+    if result is None or not job.commit_sha:
+        raise _err(409, "nothing_to_continue", "This task ended before the agent did any work.")
+    if lost:
+        raise _err(409, "change_too_large", "Its change is too large to carry into a reply.")
+    cfg = load_agents(agents_dir())[0].get(job.agent_id or "")
+    if cfg is None:
+        raise _err(422, "unknown_agent", "That agent is no longer configured.")
+    model, effort = body.model or job.model, body.effort or job.effort
+    if (model and model not in cfg.models) or (effort and effort not in cfg.efforts):
+        raise _err(422, "unknown_model", f"{cfg.name} doesn't offer that model or effort.")
+    if not body.task.strip():
+        raise _err(422, "missing_task", "Type a message first.")
+    return _submit(
+        svc,
+        who,
+        repo.url,
+        kind=JobKind.AGENT,
+        ref=job.ref,
+        task=body.task.strip(),
+        agent_id=job.agent_id,
+        model=model,
+        effort=effort,
+        user_id=job.user_id,
+        interactive=job.interactive,
+        ask_permissions=job.ask_permissions,
+        parent_job_id=job.id,
+        commit_sha=job.commit_sha,
+    )
 
 
 @router.post("/jobs/{job_id}/input", status_code=202, tags=["agents"])
@@ -559,15 +678,16 @@ def get_result(job_id: str, who: Principal = Depends(require_auth)) -> dict[str,
         "diff_stat": r[4],
         "has_patch": bool(r[5]),
         "pr_url": r[6],
-        "pr_job": _latest_pr_job(job_id),
+        "pr_job": _latest_child(job_id, JobKind.PR),
+        "check_job": _latest_child(job_id, JobKind.CHECK),
     }
 
 
-def _latest_pr_job(agent_job_id: str) -> dict[str, Any] | None:
+def _latest_child(agent_job_id: str, kind: JobKind) -> dict[str, Any] | None:
     with session_scope() as s:
         job = s.exec(
             select(Job)
-            .where(Job.parent_job_id == agent_job_id, Job.kind == JobKind.PR)
+            .where(Job.parent_job_id == agent_job_id, Job.kind == kind)
             .order_by(Job.id.desc())  # type: ignore[attr-defined]
         ).first()
     if job is None:
@@ -587,11 +707,12 @@ def _submit_pr(
     *,
     title: str | None = None,
     body: str | None = None,
+    branch: str | None = None,
 ) -> JobOut:
     with session_scope() as s:
         _job_and_repo(s, agent_job_id, who)
     try:
-        job = svc.submit_pr(agent_job_id, title=title, body=body)
+        job = svc.submit_pr(agent_job_id, title=title, body=body, branch=branch)
     except PRError as e:
         code = {
             "job_not_found": status.HTTP_404_NOT_FOUND,
@@ -608,18 +729,22 @@ def _submit_pr(
 class PRIn(BaseModel):
     title: str | None = Field(None, max_length=2_000)  # blank/absent = generated from the change
     body: str | None = Field(None, max_length=100_000)  # absent = generated; "" = empty
+    branch: str | None = Field(None, max_length=200)  # blank/absent = the default
 
 
 @router.get("/jobs/{job_id}/pr/draft", tags=["agents"])
 def pr_draft(job_id: str, who: Principal = Depends(require_auth)) -> dict[str, str]:
     """The title and description Thinair would use, so the phone can show them for editing."""
     with session_scope() as s:
-        _job_and_repo(s, job_id, who)
+        job, _ = _job_and_repo(s, job_id, who)
         r = s.get(JobResult, job_id)
-        patch, summary = (r.patch, r.summary) if r is not None else (None, None)
+        patch, summary, stat = (
+            (r.patch, r.summary, r.diff_stat) if r is not None else (None, None, None)
+        )
     if not patch:
         raise _err(status.HTTP_404_NOT_FOUND, "no_patch", "This job has no change to open.")
-    return {"title": pr_title(patch), "body": pr_body(patch, summary, job_id)}
+    title, body = pr_text(patch, summary, stat, job_id)
+    return {"title": title, "body": body, "branch": suggested_branch(job, stat)}
 
 
 @router.post("/jobs/{job_id}/pr", response_model=JobOut, status_code=201, tags=["agents"])
@@ -631,10 +756,17 @@ def create_pr(
 ) -> JobOut:
     """Open a pull request from a successful agent job's change. Queues a `pr` job; its result
     (and this job's `/result`) then carries `pr_url`. Needs THINAIR_GITHUB_TOKEN with
-    Contents and Pull requests: Read and write. The optional JSON body sets the title and
-    description; leave them out (or blank) for text generated from the change."""
+    Contents and Pull requests: Read and write. The optional JSON body sets the branch, title
+    and description; leave them out (or blank) for text generated from the change."""
     data = data or PRIn()
-    return _submit_pr(svc, who, job_id, title=clean_title(data.title), body=clean_body(data.body))
+    return _submit_pr(
+        svc,
+        who,
+        job_id,
+        title=clean_title(data.title),
+        body=clean_body(data.body),
+        branch=(data.branch or "").strip() or None,
+    )
 
 
 @router.get("/jobs/{job_id}/patch", tags=["agents"])
@@ -653,6 +785,15 @@ def get_patch(job_id: str, who: Principal = Depends(require_auth)) -> Response:
 
 
 # ---- agents --------------------------------------------------------------------------------
+@router.post("/agents/{agent_id}/consent", status_code=204, tags=["agents"])
+def accept_data_notice(agent_id: str, who: Principal = Depends(require_auth)) -> None:
+    """Say yes to an agent's data notice. Stored per person."""
+    if agent_id not in DATA_NOTICES:
+        raise _err(404, "no_notice", "That agent has nothing to agree to.")
+    with session_scope() as s:
+        setup_state.set_choice(s, who.user_id, choice_name(agent_id), None)
+
+
 @router.get("/agents", tags=["agents"])
 def list_agents(request: Request, who: Principal = Depends(require_auth)) -> list[dict[str, Any]]:
     """Configured coding agents (built-in plus `$THINAIR_DATA_DIR/agents/*.yaml`)."""
@@ -667,10 +808,14 @@ def list_agents(request: Request, who: Principal = Depends(require_auth)) -> lis
             "login_hint": a.auth_hint,
             # ACP agents can hold a conversation (replies and approvals while they work).
             "conversational": a.protocol == "acp",
+            "models": a.models,
+            "efforts": a.efforts,
             # Sign in from the app (in_app) and the last known state: ok|missing|unknown.
             "login": login_info(request, agents, a, who),
         }
-        for a in agents.values()
+        # Plain CLI agents first (the app preselects the first): they take a model choice and
+        # replies. "(chat)" agents are for steering and approving while they work.
+        for a in sorted(agents.values(), key=lambda a: a.protocol == "acp")
     ]
 
 

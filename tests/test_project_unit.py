@@ -186,7 +186,7 @@ def test_every_sandbox_image_owns_workspace_as_the_sandbox_user() -> None:
     from thinair.project.prepare import IMAGES_DIR
 
     files = sorted(IMAGES_DIR.glob("*.Dockerfile"))
-    assert {f.stem for f in files} == {"python", "node", "git"}
+    assert {f.stem for f in files} == {"python", "node", "git", "python-agent", "node-agent"}
     for f in files:
         text = f.read_text(encoding="utf-8")
         assert "chown 10001:10001 /workspace" in text and "USER 10001:10001" in text, f.name

@@ -14,18 +14,24 @@ container, and are masked in all captured output.
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
+import shlex
+import tarfile
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from thinair import textsafe
+from thinair.agents import commit_note
 from thinair.agents.config import DOWNLOAD_DIR, AgentConfig
 from thinair.agents.stream import AgentEvent, StreamParser
+from thinair.agents.usage import run_usage
 from thinair.config import get_settings
-from thinair.project.prepare import GIT_IMAGE, PreparedProject, ensure_image
+from thinair.project.prepare import GIT_IMAGE, SANDBOX_UID, PreparedProject, ensure_image
 from thinair.sandbox.egress import EgressGateway
 from thinair.sandbox.manager import SandboxManager, StdinPipe
 from thinair.sandbox.spec import SandboxSpec, VolumeMount
@@ -38,6 +44,7 @@ MAX_DIFF_BYTES = 1024**2
 # (capped) diff, but not turned into a PR from the phone.
 MAX_PATCH_BYTES = 5 * 1024**2
 PATCH_PATH = ".git/thinair.patch"  # inside the workspace, outside the working tree
+PREVIOUS_PATCH = ".git/thinair-previous.patch"
 # Dependency folders created by the install step are never part of the agent's change.
 DIFF_EXCLUDES = [":(exclude).venv", ":(exclude)node_modules"]
 # Settings from a repository's thinair.yaml `env:` that never reach an agent. The agent container
@@ -52,6 +59,37 @@ _BLOCKED_REPO_ENV = re.compile(
     re.IGNORECASE,
 )
 _GIT_ID = ["-c", "user.name=Thinair", "-c", "user.email=thinair@localhost"]
+# So `git commit` / `git stash` work for the agent (the container has no git config).
+_GIT_AGENT_ENV = {
+    "GIT_AUTHOR_NAME": "Thinair agent",
+    "GIT_AUTHOR_EMAIL": "agent@thinair.invalid",
+    "GIT_COMMITTER_NAME": "Thinair agent",
+    "GIT_COMMITTER_EMAIL": "agent@thinair.invalid",
+}
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$")
+# Keeps the snapshot commit alive without moving the branch.
+BASELINE_REF = "refs/thinair/baseline"
+_ADD = "git add -A -- . " + " ".join(shlex.quote(p) for p in DIFF_EXCLUDES)
+_SNAPSHOT = f"""set -e
+git init -q
+if git rev-parse -q --verify HEAD >/dev/null; then
+  {_ADD}
+  tree=$(git write-tree)
+  base=$(git commit-tree "$tree" -p HEAD -m "thinair: baseline")
+  git update-ref {BASELINE_REF} "$base"
+  git reset -q
+else
+  {_ADD}
+  git commit -q --allow-empty -m "thinair: baseline"
+  base=$(git rev-parse HEAD)
+fi
+now=$(date +%s)
+# Wait the second out: the time recorded is `now + 1`, and everything the agent writes must be
+# later than that (a quick write would otherwise pass for part of the install).
+sleep 1
+echo "$now"
+echo "$base"
+"""
 _GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *_GIT_ID]
 
 
@@ -75,6 +113,9 @@ class AgentResult:
     patch: bytes | None = None
     patch_too_large: bool = False
     cost_usd: float | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    session_id: str | None = None  # the agent's own id for this conversation
+    commit_message: dict[str, str] | None = None  # {"subject", "body"}, from the agent
     error_code: str | None = None
     error_message: str | None = None
     logs_tail: list[str] = field(default_factory=list)
@@ -182,7 +223,8 @@ def agent_image_tag(cfg: AgentConfig, stack: str, dockerfile: str) -> str:
 
 
 async def ensure_agent_image(mgr: SandboxManager, cfg: AgentConfig, stack: str, log: LogFn) -> str:
-    base = await ensure_image(mgr, stack, log)
+    key = f"{stack}-agent" if get_settings().agent_tools == "full" else stack
+    base = await ensure_image(mgr, key, log)
     dockerfile = agent_dockerfile(cfg, base, stack)
     tag = agent_image_tag(cfg, stack, dockerfile)  # config change -> new tag -> rebuild
     if not await asyncio.to_thread(mgr.image_exists, tag):
@@ -211,6 +253,7 @@ class CLIAdapter:
         self._passthrough = {k: env[k] for k in cfg.auth.env_passthrough if env.get(k)}
         self._image: str | None = None
         self._base: str | None = None
+        self.installed_at: int | None = None
         self._result = AgentResult()
         self._tail: deque[str] = deque(maxlen=40)
         self._egress_log: list[str] = []
@@ -240,7 +283,7 @@ class CLIAdapter:
             for k, v in self._p.resolved.env.items()
             if not (k in repo and _BLOCKED_REPO_ENV.match(k))
         }
-        return {**base, **self.cfg.env, **self._passthrough}
+        return {**_GIT_AGENT_ENV, **base, **self.cfg.env, **self._passthrough}
 
     def _spec(self, command: list[str], **kw: Any) -> SandboxSpec:
         lim = self.cfg.limits
@@ -288,6 +331,35 @@ class CLIAdapter:
         )
         return (res.exit_code if res.exit_code is not None else -1), lines
 
+    async def _snapshot(self) -> str:
+        """Commit the tree as it is after clone + install, so the diff shows only the agent's
+        work (even work it commits itself). The snapshot lives on a private ref: HEAD and the
+        index stay as cloned, so the agent's `git log` and `git status` show the project's own
+        history. Uploaded folders without git get a repository here, and the snapshot is its
+        first commit."""
+
+        # One container for the whole thing: each one costs seconds. A `!` alias runs in a
+        # shell, and the `-c` settings in _GIT_SAFE carry over to the git commands inside it.
+        code, out = await self._git(["-c", f"alias.snapshot=!{_SNAPSHOT}", "snapshot"])
+        if code != 0 or not out or not re.fullmatch(r"[0-9a-f]{40}", out[-1]):
+            raise RuntimeError("could not record the baseline commit: " + " | ".join(out[-3:]))
+        # The sandbox's clock: files changed after this second were changed after the install.
+        self.installed_at = int(out[-2]) + 1 if len(out) > 1 and out[-2].isdigit() else None
+        return out[-1]
+
+    @property
+    def secrets(self) -> list[str]:
+        """Values to mask in anything that came out of the workspace."""
+        return list(self._passthrough.values())
+
+    async def rewind(self) -> bool:
+        """Put the tree back as it was before the agent ran (dependencies stay)."""
+        if not self._base:
+            return False
+        reset, _ = await self._git(["reset", "-q", "--hard", self._base])
+        clean, _ = await self._git(["clean", "-qfd", "-e", ".venv", "-e", "node_modules"])
+        return reset == 0 and clean == 0
+
     # -- AgentAdapter --
     async def prepare(self, log: LogFn) -> None:
         stack = self._p.resolved.stack
@@ -304,16 +376,17 @@ class CLIAdapter:
             self.auth_volume,
             {"thinair.auth": self.cfg.login_id},
         )
-        # Baseline commit after clone + install, so the diff shows only the agent's work (even
-        # work it commits itself). Uploaded folders without git get a repository here.
-        await self._git(["init", "-q"])
-        await self._git(["add", "-A", "--", ".", *DIFF_EXCLUDES])
-        code, out = await self._git(["commit", "-q", "--allow-empty", "-m", "thinair: baseline"])
-        if code != 0:
-            raise RuntimeError("could not record the baseline commit: " + " | ".join(out[-3:]))
-        code, out = await self._git(["rev-parse", "HEAD"])
-        self._base = out[0] if code == 0 and out else None
+        self._base = await self._snapshot()
         await self._check_login(log)
+
+    async def apply_patch(self, patch: bytes) -> bool:
+        """Put an earlier task's change back into the workspace (after `prepare()`, so it is
+        part of this run's diff: a reply's result holds the whole change so far)."""
+        await asyncio.to_thread(
+            self._mgr.put_tar, self._p.volume, GIT_IMAGE, _patch_tar(patch), self._job
+        )
+        code, _ = await self._git(["apply", "--whitespace=nowarn", PREVIOUS_PATCH])
+        return code == 0
 
     async def _check_login(self, log: LogFn) -> None:
         check = self.cfg.auth.check_command
@@ -336,7 +409,14 @@ class CLIAdapter:
         return await asyncio.to_thread(pipe.write_line, line)
 
     async def run(
-        self, task: str, *, interactive: bool = False, ask: bool = False
+        self,
+        task: str,
+        *,
+        interactive: bool = False,
+        ask: bool = False,
+        model: str | None = None,
+        effort: str | None = None,
+        session: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Run the agent on `task`. `interactive` (ACP agents only) keeps the session open for
         more messages via `send()`; `ask` forwards permission requests instead of allowing them."""
@@ -344,6 +424,9 @@ class CLIAdapter:
             raise RuntimeError("call prepare() first")
         if interactive and self.cfg.protocol != "acp":
             raise ValueError("conversations need an ACP agent")
+        if self.cfg.commit_note:
+            task += commit_note.REQUEST
+        self._tail.clear()  # a second run (a lost session) must not be judged by the first
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
         patterns = [p.lower() for p in self.cfg.auth_error_patterns]
         auth_hit = False
@@ -383,7 +466,7 @@ class CLIAdapter:
             spec_kw["stdin"] = True
             self._stdin = StdinPipe()
         try:
-            spec = self._spec(self.cfg.argv(task), **spec_kw)
+            spec = self._spec(self.cfg.argv(task, model, effort, session), **spec_kw)
             runner = asyncio.create_task(self._mgr.run(spec, on_line, self._stdin))
             runner.add_done_callback(on_done)
             try:
@@ -412,6 +495,10 @@ class CLIAdapter:
         r.logs_tail = list(self._tail)
         is_error = bool(result_event and result_event.data.get("is_error"))
         r.cost_usd = result_event.data.get("total_cost_usd") if result_event else None
+        if result_event:
+            r.usage = run_usage(result_event.data)
+            sid = result_event.data.get("session_id")
+            r.session_id = sid if isinstance(sid, str) and _SESSION_ID.match(sid) else None
         r.summary = (result_event.text if result_event else "") or _last_lines(self._tail)
         r.success = res.exit_code == 0 and not is_error and not res.timed_out
         if res.timed_out:
@@ -422,11 +509,10 @@ class CLIAdapter:
         elif auth_hit and not r.success:
             r.error_code, r.error_message = AgentAuthError.code, self._auth_hint()
         elif not r.success:
-            r.error_code = "agent_failed"
-            r.error_message = (
-                f"{self.cfg.name} reported a failure (exit code {res.exit_code}). "
-                + (r.summary[:400] if r.summary else "")
-            ).strip()
+            said = list(self._tail) + (r.summary.splitlines() if r.summary else [])
+            r.error_code, r.error_message = textsafe.diagnose(
+                self.cfg.name, res.exit_code, res.oom_killed, said
+            )
         await self._collect_diff()
 
     async def _collect_diff(self) -> None:
@@ -447,6 +533,17 @@ class CLIAdapter:
         r.diff_stat = parse_diff_stat(stat[-1] if stat else "")
         if r.diff_stat.get("files"):
             await self._collect_patch()
+            if self.cfg.commit_note:
+                r.commit_message = commit_note.parse(
+                    await asyncio.to_thread(
+                        self._mgr.get_file,
+                        self._p.volume,
+                        f"/workspace/{commit_note.PATH}",
+                        GIT_IMAGE,
+                        self._job,
+                        commit_note.MAX_BYTES,
+                    )
+                )
 
     async def _collect_patch(self) -> None:
         """Write the binary patch into the volume and read it back as bytes. Captured output is
@@ -503,6 +600,16 @@ class CLIAdapter:
 
     def result(self) -> AgentResult:
         return self._result
+
+
+def _patch_tar(patch: bytes) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        ti = tarfile.TarInfo(PREVIOUS_PATCH)
+        ti.size, ti.mode = len(patch), 0o644
+        ti.uid = ti.gid = SANDBOX_UID
+        tar.addfile(ti, io.BytesIO(patch))
+    return buf.getvalue()
 
 
 def _last_lines(lines: deque[str], n: int = 5) -> str:

@@ -120,7 +120,7 @@ def test_bad_input_is_refused_with_a_reason(c) -> None:
 def test_only_acp_agents_and_agent_tasks_can_converse(c) -> None:
     r = start(c, agent_id="claude", interactive=True)
     assert r.status_code == 422 and r.json()["detail"]["code"] == "not_conversational"
-    assert "ACP" in r.json()["detail"]["message"]
+    assert "chat" in r.json()["detail"]["message"]
     r = c.post("/api/jobs", json={"repo_url": URL, "kind": "profile", "interactive": True})
     assert r.status_code == 422
     # ask_permissions without a conversation means nothing and is not stored

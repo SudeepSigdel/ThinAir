@@ -441,8 +441,11 @@ def test_pr_executor_uses_a_push_key_and_a_separate_pr_key(gh, monkeypatch) -> N
     async def fake_build(mgr, job_id, volume, **kw):
         pushed["build_token"] = kw["token"]
 
-    async def fake_push(mgr, job_id, volume, branch, cred, log):
+    async def fake_push(mgr, job_id, volume, branch, cred, log, **kw):
         pushed["push_token"], pushed["source"] = cred.token, cred.source
+
+    async def fake_git(*a, **k):
+        return 0, ["a" * 40]  # `rev-parse HEAD` after the push
 
     class FakeClient:
         def __init__(self, token, source="token", **kw):
@@ -462,6 +465,7 @@ def test_pr_executor_uses_a_push_key_and_a_separate_pr_key(gh, monkeypatch) -> N
             pass
 
     monkeypatch.setattr(prmod, "ensure_image", fake_noop)
+    monkeypatch.setattr(prmod, "_git", fake_git)
     monkeypatch.setattr(prmod, "build_commit", fake_build)
     monkeypatch.setattr(prmod, "push_branch", fake_push)
     monkeypatch.setattr(prmod, "GitHubClient", FakeClient)

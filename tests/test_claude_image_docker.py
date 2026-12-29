@@ -49,7 +49,7 @@ async def test_real_claude_code_runs_as_the_sandbox_user_and_reports_logged_out(
         assert "thinair auth claude" in e.value.message  # the friendly message, not a stack trace
 
         res, out = await mgr.run_capture(adapter._spec(["claude", "--version"], timeout_s=120))
-        assert res.exit_code == 0 and "2.1.311" in " ".join(out), out
+        assert res.exit_code == 0 and claude_test_cfg.version in " ".join(out), out
         res, out = await mgr.run_capture(
             adapter._spec(["sh", "-c", "id -u; node --version"], timeout_s=60)
         )

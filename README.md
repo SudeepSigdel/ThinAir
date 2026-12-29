@@ -1,16 +1,39 @@
 # Thinair
 
-Thinair is a small, self-hosted server for working on your code from your phone. Point it at a
-GitHub repository and it does one of two things inside a locked-down Docker sandbox:
+Hand a coding task to an agent from your phone, on a server you own. Your code, your agent login
+and the results stay on your machine; Thinair has no hosted service, account or tracking.
 
-- **Resource profile:** runs the project's tests under shrinking CPU and memory limits and
-  reports the smallest setup that still passes, plus a recommended size with headroom.
-- **Agent task:** runs a coding agent CLI (Claude Code today) on a task you type, such as
-  "fix the failing tests", using **your own** agent login, then shows you what it changed as a diff.
+Point it at a GitHub repository, type the task, and a coding agent CLI (Claude Code, Codex, Gemini
+CLI and others) works on it inside a locked-down Docker container, using **your own** agent
+sign-in. You get the diff, the result of your project's tests run by Thinair (not the agent's word
+for it), and a button that opens the pull request. It can also measure the smallest CPU and memory
+your tests pass with.
 
-Thinair never talks to an AI model itself. It drives the official agent CLIs as black boxes.
+**It is for you if** you have, or want, a small server (1-4 GB is enough) or a computer you leave
+on, you already pay for or have free access to a coding agent, and you care where your code and
+logins live.
+
+**Use something else if**
+
+- you want no setup at all: [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)
+  and [Codex cloud](https://learn.chatgpt.com/docs/cloud) run on their makers' machines;
+- you want to steer a session already running on your laptop: [Happy](https://happy.engineering);
+- you want a native iPhone or Android app (Thinair is a web app you add to the home screen);
+- your code is not on GitHub.
+
+**What it does not promise:** the agent's model provider still receives whatever the agent reads,
+under your agreement with them. Passing tests are evidence, not proof; review the change. It is a
+young project with one maintainer.
 
 ## The 30-second demo
+
+<p>
+  <img src="docs/screenshots/home.png" width="240" alt="Home: a box asking what the agent should do">
+  <img src="docs/screenshots/result.png" width="240" alt="A finished task with its test result">
+  <img src="docs/screenshots/review.png" width="240" alt="Reviewing the change on a phone">
+</p>
+
+(Sample data.)
 
 On your phone, open Thinair, add `https://github.com/you/your-api` as a project, choose
 **Resource profile** and tap **Start profile**.
@@ -22,17 +45,49 @@ test deterministic", and watch Claude Code work. When it finishes, review the di
 
 ## Status
 
-Early, working MVP (phase 1). Working and tested: resource profiles, Claude Code agent tasks,
-live logs, the mobile web app (installable as a PWA), token auth, Docker Compose install.
-Private GitHub repositories and opening pull requests work after two taps on **Connect GitHub** (see below).
-Telegram notifications tell you when a job finishes. Built-in agents: Claude Code, Codex and
-Gemini CLI. Several people can share one server, each with their own jobs and agent logins.
+Early. It has agent tasks with live logs, diff review and pull requests (public and
+private repositories), replies and approvals from the phone, resource profiles, notifications
+and several users. Built-in agents: Claude Code, Codex and Gemini CLI, plus agents from the ACP
+registry.
 
-## Quickstart (about 2 minutes)
+## Try it on your own computer first
 
-You need a Linux machine (a 1–4 GB VM is enough, ARM or x86) or a desktop with
-[Docker](https://docs.docker.com/engine/install/) and its Compose plugin. On a fresh Linux
-machine the installer offers to install Docker for you. Using Oracle Cloud's free Arm machines?
+No server needed. You need [Docker Desktop](https://docs.docker.com/desktop/) running (Windows or
+macOS), or Docker with the Compose plugin (Linux).
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/SudeepSigdel/ThinAir/main/install.ps1 | iex
+```
+
+macOS and Linux (not tried on macOS, and neither script on a clean machine):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SudeepSigdel/ThinAir/main/install.sh | THINAIR_PHONE=skip sh
+```
+
+To read a script before running it, save it first: `irm <that address> -OutFile install.ps1`,
+open the file, then `powershell -ExecutionPolicy Bypass -File install.ps1` (for the shell script:
+`curl -fsSLO <address>`, read it, `sh install.sh`).
+
+It ends with a one-time link that opens Thinair; press **Sign in**. Add a public GitHub repository
+and start a **Resource profile**: that needs no agent account. For an agent task, sign in to your
+agent under **Settings, Agents**.
+
+It works while the computer is awake and Docker is running, and only this computer can reach it.
+To use your phone too, the simplest safe way is [Tailscale](https://tailscale.com/download) on
+both: run `tailscale serve --bg --https=443 http://127.0.0.1:8080`, add
+`THINAIR_PUBLIC_URL=https://<your-computer>.<tailnet>.ts.net` to `~/thinair/.env`, run
+`docker compose up -d` there, then `docker compose exec thinair thinair qr` (these phone steps are
+not yet tried on Windows). On a network you trust you can instead set `THINAIR_BIND=0.0.0.0`, but
+that is unencrypted and the app can't be installed on the phone.
+
+## On a server (always on)
+
+You need a Linux machine (a 1–4 GB VM is enough, ARM or x86). On a fresh one the installer offers
+to install Docker for you. Creating a new server? [deploy/cloud-init.yaml](deploy/cloud-init.yaml)
+does the whole setup at first boot (not yet tried on a real server). Using Oracle Cloud's free Arm machines?
 See [docs/oracle.md](docs/oracle.md). Then run:
 
 ```sh
@@ -215,12 +270,51 @@ The same works for **Codex** (`thinair auth codex`: it shows a link and a one-ti
 replaced by Antigravity CLI; an API key still works.
 
 Agents that speak the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) work too:
-**Claude Code (ACP)** and **Gemini CLI (ACP)** are built in and reuse the `claude` / `gemini`
+**Claude Code (chat)** and **Gemini CLI (chat)** are built in and reuse the `claude` / `gemini`
 logins.
+
+### Models, replies and usage
+
+With Claude Code you pick the **model** (Opus, Sonnet, Haiku) and **effort** for each task, or leave
+both on the default. When a task finishes, type in the **Reply** box to keep going: Thinair makes a
+fresh copy of the same commit, puts the earlier change back and resumes the agent's own session, so
+it remembers what you discussed. The diff is the whole change so far, and a pull request from a
+reply updates the one the first task opened. (Agents that can't resume a session get a short note of
+what happened before. Dependencies are installed from the original commit, so a package the earlier
+change added is not preinstalled.)
+
+When the agent changed something, Thinair runs the project's tests itself and shows the outcome
+with the result: passed, failed, no tests found, could not run, or timed out. If they fail it also
+says whether they failed before the change, and it points out when the agent edited the tests or
+the installed packages. The tests run in the copy the agent worked in, so a pass is good evidence,
+not proof.
+Turn it off with `THINAIR_VERIFY_TESTS=false`.
+
+**Clean copy.** Those tests run where the agent worked, so it could have changed installed
+packages or the test runner. Noticing that is only a hint: Thinair looks at which files changed
+since the install, and skips caches such as `__pycache__`, so deletions, links and cached code can
+slip past. For stronger evidence, use a clean copy. **Check in a clean copy** tests again from a fresh clone of the
+starting commit: dependencies installed from that commit, then only the change in the diff, with
+that commit's test command. Thinair does this by itself when the agent changed tests, test
+settings or installed packages (`THINAIR_AUTO_CLEAN_CHECK=false` turns that off). It adds roughly
+15-30 seconds on a small project. If the change edits dependency files, the clean copy says it used
+the old ones and offers a second run with the new ones, which runs install scripts the agent chose.
+It rules out what the diff does not show. It is not proof: a change can still alter the tests or
+how they are configured, so review it.
+
+The agent also writes the commit message and pull request text for its change, in your
+repository's style, and you can edit them before anything is pushed. **Settings > Usage** adds up
+runs, tokens and estimated cost by model and by project.
+
+Each result shows what the run used: tokens, the models involved and the CLI's own cost estimate
+(not a bill; on a subscription it is what the same work would cost on the API).
+
+Agents run in a fuller image with `git`, `curl`, `make` and a compiler (about 1.6 GB of disk per
+stack, downloaded once). On a small disk set `THINAIR_AGENT_TOOLS=slim`.
 
 ### Conversations: reply and approve from your phone
 
-With an ACP agent (for example **Claude Code (ACP)**), tick **Keep the conversation open** when
+With an ACP agent (for example **Claude Code (chat)**), tick **Keep the conversation open** when
 you start a task. When the agent finishes a step it waits for you: reply with more instructions,
 tap **Stop this step** to interrupt it, or **Finish** to collect the result and diff as usual.
 Tick **Ask me before it acts** as well and every command or file edit the agent wants to make
@@ -454,6 +548,14 @@ the previous answer. It assumes more memory never hurts and less CPU never needs
 and every report says so. Swap is disabled so out-of-memory kills can't hide. Peak memory and CPU
 time come from the container's own cgroup counters, read inside the container. That gives
 typically 10–14 runs instead of 20 for a 4 × 5 grid. Reports download as Markdown or JSON.
+
+## Staying up to date
+
+The server: run the installer again (`thinair doctor` says when there is a new release). The agent
+CLIs are pinned for reproducible builds; a weekly workflow
+([agent-updates.yml](.github/workflows/agent-updates.yml)) bumps them, tests them in containers and
+opens a pull request, so each release ships current agents. To bump by hand:
+`python scripts/update_agents.py`.
 
 ## Command line
 

@@ -53,7 +53,7 @@ def test_agent_success_message() -> None:
         s.commit()
     msg = job_message(jid, "https://thinair.example.com/")
     assert msg.splitlines() == [
-        "✅ demo: Agent task done",
+        "🏁 demo: Agent task finished",
         "Fix the flaky test",
         "2 file(s) changed, +5 −1",
         f"https://thinair.example.com/#/job/{jid}",
@@ -67,7 +67,7 @@ def test_pr_success_links_the_pull_request() -> None:
         s.add(JobResult(job_id=jid, pr_url="https://github.com/octo/demo/pull/9"))
         s.commit()
     msg = job_message(jid, None)
-    assert "Pull request done" in msg and "https://github.com/octo/demo/pull/9" in msg
+    assert "Pull request finished" in msg and "https://github.com/octo/demo/pull/9" in msg
     assert "#/job/" not in msg  # no public URL configured: no link
 
 

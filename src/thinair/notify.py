@@ -25,14 +25,23 @@ Notifier = Callable[[str], Awaitable[None]]  # takes a finished job's id
 BOT_TOKEN_RE = re.compile(r"^[0-9]{3,20}:[A-Za-z0-9_-]{20,100}$")
 CHAT_ID_RE = re.compile(r"^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$")
 NOTIFY_STATUSES = {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.TIMEOUT}  # not cancelled
-ICONS = {JobStatus.SUCCEEDED: "✅", JobStatus.FAILED: "❌", JobStatus.TIMEOUT: "⏱"}
+ICONS = {JobStatus.SUCCEEDED: "🏁", JobStatus.FAILED: "❌", JobStatus.TIMEOUT: "⏱"}
 KIND_LABELS = {
     JobKind.PROFILE: "Resource profile",
     JobKind.AGENT: "Agent task",
     JobKind.PR: "Pull request",
+    JobKind.CHECK: "Clean-copy check",
+}
+TEST_WORDS = {
+    "no_summary": "The tests did not report a result",
+    "passed": "Tests passed",
+    "failed": "Tests failed",
+    "no_tests": "No tests found",
+    "could_not_run": "Tests could not run",
+    "timed_out": "Tests timed out",
 }
 STATUS_WORDS = {
-    JobStatus.SUCCEEDED: "done",
+    JobStatus.SUCCEEDED: "finished",
     JobStatus.FAILED: "failed",
     JobStatus.TIMEOUT: "timed out",
 }
@@ -73,7 +82,7 @@ def job_summary(job_id: str) -> Summary | None:
         return None
     kind = KIND_LABELS.get(job.kind, job.kind)
     lines: list[str] = []
-    if job.task and job.kind in (JobKind.AGENT, JobKind.PR):
+    if job.task and job.kind in (JobKind.AGENT, JobKind.PR, JobKind.CHECK):
         first = next((ln.strip() for ln in job.task.splitlines() if ln.strip()), "")
         lines.append(first[:120] + ("…" if len(first) > 120 else ""))
     if job.status == JobStatus.SUCCEEDED:
@@ -83,6 +92,9 @@ def job_summary(job_id: str) -> Summary | None:
             st = result.diff_stat or {}
             files, ins, dels = st.get("files", 0), st.get("insertions", 0), st.get("deletions", 0)
             lines.append(f"{files} file(s) changed, +{ins} −{dels}")
+            verdict = TEST_WORDS.get((st.get("tests") or {}).get("state"))
+            if verdict:
+                lines.append(verdict)
         if report and report.min_config:
             mc = report.min_config
             lines.append(

@@ -1,0 +1,59 @@
+# Keeps the agent CLIs current: once a week, bump the pinned versions, test them with real
+# containers (no account needed), and open a pull request. A person reviews and merges it.
+# Needs "Allow GitHub Actions to create and approve pull requests" in the repository settings.
+# The tests run here because pull requests opened with GITHUB_TOKEN don't start other workflows.
+name: Agent updates
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: agent-updates
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Bump pinned versions
+        id: bump
+        run: |
+          python3 scripts/update_agents.py | tee changes.md
+          if git diff --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"
+          else echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Test the new versions
+        if: steps.bump.outputs.changed == 'true'
+        id: test
+        continue-on-error: true
+        run: |
+          uv sync --extra dev
+          uv run pytest -m "not docker"
+          uv run pytest -m docker tests/test_claude_image_docker.py tests/test_more_agents_docker.py tests/test_agent_login_docker.py
+      - name: Open or update the pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.test.outcome }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            cat changes.md
+            echo
+            echo "Tests with the new versions: **$RESULT** ($RUN)."
+            echo "Before merging, read the release notes: flags, output formats and login screens can change."
+          } > body.md
+          rm changes.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c chore/agent-updates
+          git add src/thinair/agents/builtin
+          git commit -m "chore(agents): update pinned agent CLIs"
+          git push --force origin chore/agent-updates
+          gh pr create --title "chore(agents): update pinned agent CLIs" --body-file body.md \
+            || gh pr edit chore/agent-updates --body-file body.md

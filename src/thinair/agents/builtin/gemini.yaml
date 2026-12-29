@@ -5,8 +5,8 @@
 # Antigravity CLI on 2026-06-18. A Gemini API key (GEMINI_API_KEY) or a paid plan still works.
 id: gemini
 name: Gemini CLI
-version: "0.67.0"
-install: npm install -g @google/gemini-cli@0.67.0
+version: "0.74.1"
+install: npm install -g @google/gemini-cli@0.74.1
 needs_node: true          # requires Node.js 20+
 output: gemini-stream-json
 command:
@@ -27,6 +27,7 @@ env:
   # Login inside a container has no browser: print a link and ask for the code instead (the
   # CLI's own error messages recommend this for manual authentication).
   NO_BROWSER: "true"
+commit_note: true
 auth:
   config_dir: /thinair-auth
   login_command: [gemini]                   # interactive: choose "Sign in with Google", then /quit
